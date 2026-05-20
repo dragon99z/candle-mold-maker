@@ -1,6 +1,6 @@
 {
   "name": "mold-maker",
-  "version": "0.1.0-beta.1",
+  "version": "0.2.0-beta.1",
   "description": "Source-available two-part mold generator for 3D printing. Load an STL/OBJ, pick a parting plane, export print-ready mold halves with auto-generated sprues, vents, and registration pins.",
   "main": ".vite/build/electron.js",
   "scripts": {
