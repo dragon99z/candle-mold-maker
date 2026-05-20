@@ -17,6 +17,9 @@ import {
   geometryToManifold,
   manifoldToGeometry,
 } from './manifoldBridge';
+import { validateMesh, type MeshRepairLog } from './validateMesh';
+import { undercutFraction } from './draftAnalysis';
+import { capOpenBoundaries } from './capOpenBoundaries';
 import {
   getRegistrationPinPositionsForEnvelope,
   getRotationForAxis,
@@ -59,6 +62,41 @@ export interface GenerateMoldOptions {
    * user's choice wins. See `computeChannelPositions` for full semantics.
    */
   sprueOverride?: { a: number; b: number };
+  /**
+   * Additional parting planes applied AFTER the primary plane. Each
+   * additional plane cuts every existing piece into two — so 1 primary +
+   * 2 additional planes can yield up to 8 pieces (2 × 2 × 2). Planes that
+   * miss a piece entirely (the piece lies fully on one side) leave that
+   * piece intact rather than producing an empty manifold.
+   *
+   * The PRIMARY plane (axis/offset/cutAngle args) is the one the sprue,
+   * vents, and registration pins attach to — it represents the main
+   * "top vs bottom" parting surface. Additional planes are pure cuts:
+   * no sprue, no pins. This matches users' mental model — they think of
+   * the first cut as the main split and any additional cuts as further
+   * subdivision of the resulting pieces.
+   *
+   * Empty array (default) reproduces the legacy 2-piece behavior exactly.
+   */
+  additionalPlanes?: Array<{
+    axis: Axis;
+    /** 0..1 normalized along the chosen axis. */
+    offset: number;
+    /** Tilt around hinge axis in degrees, default 0. */
+    cutAngle?: number;
+  }>;
+  /**
+   * Hollow-vessel mode (plant pots, jars, cups). When true, open boundary
+   * loops in the input mesh are capped before CSG so a non-watertight rim
+   * doesn't hard-fail geometryToManifold.
+   *
+   * Phase 1 scope: this ONLY makes the mesh watertight (so the tool stops
+   * crashing on open vessels). It does NOT yet generate a core to form the
+   * interior cavity — that's Phase 2. With Phase 1 alone, a hollow vessel
+   * produces a mold that casts a SOLID version of its exterior. The number
+   * of holes closed is reported back via the repair log.
+   */
+  isHollow?: boolean;
 }
 
 /**
@@ -73,13 +111,34 @@ export interface GenerateMoldOptions {
  *   • Throws if Manifold can't form a valid manifold from the input mesh
  *     (usually means non-watertight geometry).
  */
+export interface GenerateMoldResult {
+  /**
+   * The mold pieces, in a stable order:
+   *   [0] = "top half" of the primary parting plane (carries the sprue
+   *         and vent holes)
+   *   [1] = "bottom half" of the primary parting plane (carries the
+   *         registration-pin sockets)
+   *   [2..] = subdivisions produced by additional planes, in the order
+   *           those planes were applied. Each additional plane cuts every
+   *           existing piece into two; pieces a plane misses are left intact.
+   *
+   * For the legacy 1-plane case (no additionalPlanes) this is always a
+   * 2-element array: [top, bottom].
+   */
+  pieces: THREE.BufferGeometry[];
+  /** Mesh validation log — populated even on success. Callers can read this
+   *  to surface a "we auto-repaired your mesh" toast, or ignore it entirely
+   *  if the input was clean. See validateMesh.ts for what gets reported. */
+  repairs: MeshRepairLog;
+}
+
 export async function generateMold(
   geometry: THREE.BufferGeometry,
   boundingBox: THREE.Box3,
   axis: Axis,
   offset: number, // 0-1 normalized
   options: GenerateMoldOptions = {},
-): Promise<{ top: THREE.BufferGeometry; bottom: THREE.BufferGeometry }> {
+): Promise<GenerateMoldResult> {
   const wasm = await getManifold();
   const { Manifold } = wasm;
 
@@ -134,12 +193,57 @@ export async function generateMold(
   // circumscribing box of the actual shell.
   const envelope = computeMoldEnvelope(boundingBox, moldBoxShape, axis, wallThickness);
 
-  // Convert the model to a Manifold
+  // Pre-flight mesh validation. Drops NaN/Infinity vertices, zero-edge
+  // slivers, and degenerate (near-zero-area) triangles that would otherwise
+  // cause Manifold to throw cryptic WASM errors like "table index is out of
+  // bounds." `repairs` is returned to the caller so the UI can show a
+  // "fixed N triangles" toast — silent repair would deny users the chance
+  // to clean up their source files upstream.
+  const validated = validateMesh(geometry);
+  const repairs = validated.repairs;
+  let cleanGeometry = validated.geometry;
+
+  // Hollow-vessel mode (Phase 1): cap open boundary loops so a non-watertight
+  // rim (the defining feature of an open pot/jar) doesn't hard-fail Manifold.
+  // Runs AFTER validateMesh so capping operates on already-cleaned geometry
+  // (no NaN/degenerate triangles to corrupt the boundary-edge counts). The
+  // count of holes closed is folded into the same repair log the UI toasts.
+  if (options.isHollow) {
+    const capped = capOpenBoundaries(cleanGeometry);
+    repairs.closedHoles = capped.holesClosed;
+    cleanGeometry = capped.geometry;
+  }
+
+  // Convert the model to a Manifold. Errors here are classified so users get
+  // an actionable message instead of a generic "may not be watertight" line.
+  // Common Manifold-time failure modes:
+  //   • "table index out of bounds" — corrupted indices or non-manifold edges
+  //     surviving the merge step. Often caused by self-intersecting surfaces.
+  //   • "not manifold" / "manifold check failed" — the input has 3+ faces
+  //     sharing an edge, or holes the merge couldn't close.
+  // We can't repair these (would change the user's geometry meaningfully) so
+  // we surface them as targeted hints. Anything else falls back to the
+  // historical "may not be watertight" message.
   let modelManifold;
   try {
-    modelManifold = geometryToManifold(wasm, geometry);
+    modelManifold = geometryToManifold(wasm, cleanGeometry);
   } catch (e) {
     console.error('Failed to create manifold from geometry:', e);
+    const msg = e instanceof Error ? e.message : String(e);
+    if (/table index/i.test(msg) || /out of bounds/i.test(msg)) {
+      throw new Error(
+        'Mesh has corrupted topology (likely self-intersecting faces or ' +
+        'non-manifold edges). Try repairing the model in Blender or ' +
+        'Meshmixer before importing.',
+      );
+    }
+    if (/manifold/i.test(msg)) {
+      throw new Error(
+        'Mesh has non-manifold edges (an edge shared by 3 or more faces, ' +
+        'or holes the auto-merge could not close). Repair the model in ' +
+        'Blender (Mesh > Clean Up) before importing.',
+      );
+    }
     throw new Error('Could not convert geometry to manifold. The model may not be watertight.');
   }
 
@@ -299,15 +403,90 @@ export async function generateMold(
     }
   }
 
-  const topGeo = manifoldToGeometry(topResult);
-  const bottomGeo = manifoldToGeometry(bottomResult);
+  // ── Additional sequential cuts ──
+  //
+  // After the primary plane has been applied (and sprue/pins/vents added),
+  // each additional plane cuts every existing piece into two. Pieces that
+  // lie fully on one side of a plane are returned intact rather than
+  // producing an empty manifold — splitByPlane returns [whole, empty] or
+  // [empty, whole] in those cases, and we filter empties out.
+  //
+  // Why this happens AFTER sprue/pin work, not before: the sprue and pins
+  // are physically anchored to the primary parting surface. Splitting first
+  // would leave additional pieces with no clear "top" to attach features
+  // to, and would change the meaning of "top half" mid-pipeline. By doing
+  // primary-plus-features first, the sequential cuts become a pure topology
+  // operation on already-finished mold geometry.
+  let pieces: any[] = [topResult, bottomResult];
 
-  return { top: topGeo, bottom: bottomGeo };
+  if (options.additionalPlanes && options.additionalPlanes.length > 0) {
+    for (const plane of options.additionalPlanes) {
+      const planeAngle = ENABLE_OBLIQUE_PLANES ? clampCutAngle(plane.cutAngle ?? 0) : 0;
+      const planeEq = getPlaneEquation(
+        [bboxMin.x, bboxMin.y, bboxMin.z],
+        [bboxMax.x, bboxMax.y, bboxMax.z],
+        plane.axis, plane.offset, planeAngle,
+      );
+
+      const next: any[] = [];
+      for (const piece of pieces) {
+        const [above, below] = piece.splitByPlane(
+          planeEq.normal as [number, number, number],
+          planeEq.originOffset,
+        );
+        // splitByPlane always returns two manifolds. When the plane misses
+        // the piece entirely, one of them is empty (zero triangles). We
+        // skip empties — they'd serialize as zero-vertex BufferGeometries
+        // and render as nothing, which is a far worse UX than just keeping
+        // the original piece intact when the plane doesn't bisect it.
+        const aboveMesh = above.getMesh();
+        const belowMesh = below.getMesh();
+        if (aboveMesh.triVerts.length > 0) next.push(above);
+        if (belowMesh.triVerts.length > 0) next.push(below);
+
+        // Defensive: if BOTH sides came back empty (shouldn't happen for a
+        // non-empty input but Manifold can produce surprises on degenerate
+        // inputs), keep the original piece so we don't silently drop it.
+        if (aboveMesh.triVerts.length === 0 && belowMesh.triVerts.length === 0) {
+          next.push(piece);
+        }
+      }
+      pieces = next;
+    }
+  }
+
+  // Convert all pieces to BufferGeometries. manifoldToGeometry throws an
+  // EmptyManifoldError for zero-tri inputs — but we filtered those above,
+  // so any throw here is a real failure (e.g. CSG collapsed the primary
+  // halves) that should propagate.
+  const pieceGeos = pieces.map(p => manifoldToGeometry(p));
+
+  return { pieces: pieceGeos, repairs };
 }
 
 /**
  * Auto-detect the best parting plane by analyzing the geometry.
- * Tests multiple axis/offset combos and picks the one with the most balanced split.
+ *
+ * Scoring philosophy (changed 2026-05: undercut-aware).
+ * Experienced mold-makers choose a parting plane primarily to AVOID
+ * undercuts — geometry that locks the part into the mold so you physically
+ * can't pull it out without destroying the part or the mold. A perfectly
+ * balanced 50/50 split through a shape with lock-in is worse than a lopsided
+ * split that demolds cleanly. So the TRUE-undercut fraction is a heavily-
+ * weighted PENALTY; balance, centeredness, axis preference, and extent only
+ * decide between planes of similar demoldability.
+ *
+ * "True undercut" here means draftAnalysis.undercutFraction — faces pointing
+ * back toward the mold (score < 0), NOT the vertical silhouette walls that
+ * every convex shape has. That distinction matters: using the heatmap's red
+ * bucket (which includes silhouette walls) would penalize convex shapes for
+ * their unavoidable parting-line edges and pick bizarre thin-axis splits.
+ * For a convex part undercutFraction is 0 on every axis, so scoring cleanly
+ * falls back to the original balance/extent heuristic.
+ *
+ * Cost: O(candidates × triangles). 57 candidates (3 axes × 19 offsets) each
+ * do one full face-classification pass. This runs on a button click, not a
+ * slider drag, so a few hundred ms on a large mesh is acceptable.
  *
  * Pure function — no CSG, no WASM. Fast enough to stay on the main thread.
  */
@@ -348,7 +527,16 @@ export async function autoDetectPlane(
         else below++;
       }
 
-      // Score: balance (50/50 split is ideal) + prefer Z axis (gravity)
+      // ── True-undercut analysis (the dominant signal) ──
+      // Fraction of faces that genuinely lock the part into this mold half
+      // (score < 0 — pointing back toward the mold). Excludes vertical
+      // silhouette walls. 0 for any convex shape, so convex parts fall back
+      // to the balance/extent heuristic below. cutAngle=0 here: auto-detect
+      // only proposes axis-aligned planes; the user tilts afterward with the
+      // Cut Angle slider.
+      const undercut = undercutFraction(geometry, axis, offset, bbox, 0);
+
+      // Balance (50/50 split is ideal) — a tie-breaker, not the driver.
       const total = above + below;
       const balance = 1 - Math.abs(above - below) / total;
 
@@ -361,7 +549,18 @@ export async function autoDetectPlane(
       // Prefer the axis with the largest extent (more room for the mold)
       const extentNorm = range / Math.max(bboxSize.x, bboxSize.y, bboxSize.z);
 
-      const score = balance * 0.6 + centeredness * 0.2 + axisPref + extentNorm * 0.15;
+      // The undercut PENALTY dominates at weight 3.0: even a few percent of
+      // locking faces (0.03 × 3 = 0.09) outweighs the whole base heuristic
+      // (balance + centeredness + axisPref + extent sum to <1.0 and are
+      // typically near-equal across axes for a given shape). This makes
+      // lock-in avoidance the deciding factor whenever it's present, while
+      // leaving convex shapes (undercut=0) to the original balance logic.
+      const base =
+        balance * 0.6 +
+        centeredness * 0.2 +
+        axisPref +
+        extentNorm * 0.15;
+      const score = base - undercut * 3.0;
 
       if (score > bestScore) {
         bestScore = score;

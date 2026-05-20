@@ -47,10 +47,10 @@ describe('generateMold — end-to-end at cutAngle > 0', () => {
 
     // Both halves should have geometry — empty returns mean the CSG split
     // failed or the plane landed entirely on one side.
-    expect(result.top).toBeDefined();
-    expect(result.bottom).toBeDefined();
-    expect(result.top.attributes.position.count).toBeGreaterThan(0);
-    expect(result.bottom.attributes.position.count).toBeGreaterThan(0);
+    expect(result.pieces[0]).toBeDefined();
+    expect(result.pieces[1]).toBeDefined();
+    expect(result.pieces[0].attributes.position.count).toBeGreaterThan(0);
+    expect(result.pieces[1].attributes.position.count).toBeGreaterThan(0);
   });
 
   it('places top-half centroid on the +normal side of the tilted plane', async () => {
@@ -72,8 +72,8 @@ describe('generateMold — end-to-end at cutAngle > 0', () => {
     // Centroid of the top half should sit on the +normal side, bottom on -.
     // If the cutter path ignored cutAngle, both halves would centre near
     // z = splitPos and this would flip.
-    const topCentroid = centroidOf(result.top);
-    const bottomCentroid = centroidOf(result.bottom);
+    const topCentroid = centroidOf(result.pieces[0]);
+    const bottomCentroid = centroidOf(result.pieces[1]);
     expect(signedDistance(topCentroid, plane)).toBeGreaterThan(0);
     expect(signedDistance(bottomCentroid, plane)).toBeLessThan(0);
   });
@@ -84,7 +84,7 @@ describe('generateMold — end-to-end at cutAngle > 0', () => {
     const axisAligned = await generateMold(geometry, bbox, 'z', 0.5, { cutAngle: 0 });
     // At cutAngle=0 the top half's minimum Z should sit at (or above) the
     // split position within CSG tolerance — the historical guarantee.
-    const topMinZ = minZ(axisAligned.top);
+    const topMinZ = minZ(axisAligned.pieces[0]);
     // splitPos for offset=0.5 on a [-10..10] cube is 0. Allow tolerance for
     // mesh boundary offset + pin geometry sticking down slightly (pins are
     // cylinders centred on the seam).
@@ -131,13 +131,13 @@ describe('generateMold — end-to-end on axis=x', () => {
     // axis='x', offset=0.5 → splitPos x = 0 (bbox centered on origin)
     const result = await generateMold(geometry, bbox, 'x', 0.5, { cutAngle: 0 });
 
-    expect(result.top.attributes.position.count).toBeGreaterThan(0);
-    expect(result.bottom.attributes.position.count).toBeGreaterThan(0);
+    expect(result.pieces[0].attributes.position.count).toBeGreaterThan(0);
+    expect(result.pieces[1].attributes.position.count).toBeGreaterThan(0);
 
     // Top half AABB on X: min just below splitPos (pin protrusion), max past
     // the part's +x edge (mold envelope overhangs the part).
-    const topBB = aabbOf(result.top);
-    const bottomBB = aabbOf(result.bottom);
+    const topBB = aabbOf(result.pieces[0]);
+    const bottomBB = aabbOf(result.pieces[1]);
     const splitX = 0;
 
     // Top extends past splitPos in +x (mold body + wall thickness).
@@ -207,13 +207,13 @@ describe('generateMold — end-to-end with sprueOverride', () => {
       sprueOverride: override,
     });
 
-    expect(manual.top.attributes.position.count).toBeGreaterThan(0);
-    expect(manual.bottom.attributes.position.count).toBeGreaterThan(0);
+    expect(manual.pieces[0].attributes.position.count).toBeGreaterThan(0);
+    expect(manual.pieces[1].attributes.position.count).toBeGreaterThan(0);
 
     // Structural difference: position arrays differ in length OR values.
     // If override were silently dropped, these would be identical.
-    const autoPos = auto.top.attributes.position.array as Float32Array;
-    const manualPos = manual.top.attributes.position.array as Float32Array;
+    const autoPos = auto.pieces[0].attributes.position.array as Float32Array;
+    const manualPos = manual.pieces[0].attributes.position.array as Float32Array;
     expect(geometriesDiffer(autoPos, manualPos)).toBe(true);
   });
 
@@ -228,8 +228,8 @@ describe('generateMold — end-to-end with sprueOverride', () => {
       cutAngle: 0,
       sprueOverride: undefined,
     });
-    expect(b.top.attributes.position.count).toBe(a.top.attributes.position.count);
-    expect(b.bottom.attributes.position.count).toBe(a.bottom.attributes.position.count);
+    expect(b.pieces[0].attributes.position.count).toBe(a.pieces[0].attributes.position.count);
+    expect(b.pieces[1].attributes.position.count).toBe(a.pieces[1].attributes.position.count);
   });
 });
 

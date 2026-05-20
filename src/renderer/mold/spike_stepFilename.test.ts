@@ -1,3 +1,7 @@
+// @vitest-environment node
+//
+// (See stepExporter.test.ts header for why this directive is needed.)
+//
 // REGRESSION GUARD for opencascade.js v1.1.1 emscripten filename-length bug.
 //
 // STEPControl_Writer.Write(filename) corrupts the path argument when

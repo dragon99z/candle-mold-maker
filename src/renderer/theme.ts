@@ -33,6 +33,10 @@ export const colors = {
 
   // Semantic
   errorBg: '#7a1e1e',
+  /** Amber background for non-error informational notices (e.g. "we
+   *  auto-repaired your mesh"). Distinct from errorBg so users can tell
+   *  at a glance whether their action succeeded or failed. */
+  infoBg: '#7a5a1e',
 
   // Scene helpers
   gridMajor: '#333355',

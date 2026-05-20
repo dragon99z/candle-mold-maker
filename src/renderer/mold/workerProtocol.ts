@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { MoldBoxShape } from '../types';
+import type { MeshRepairLog } from './validateMesh';
 
 /**
  * Message protocol between the main thread and the mold-generation worker.
@@ -65,6 +66,26 @@ export type WorkerRequest = {
      * is responsible for warning the user in that case.
      */
     sprueOverride?: { a: number; b: number };
+    /**
+     * Additional parting planes applied AFTER the primary plane (axis/
+     * offset/cutAngle above). Each one cuts every existing piece into two,
+     * so the output `pieces` array can grow up to 2^(N+1) elements for N
+     * additional planes. Omitted or empty → legacy 2-piece behavior.
+     *
+     * Sprue, vents, and registration pins attach ONLY to the primary
+     * plane's halves — additional planes are pure topological cuts.
+     */
+    additionalPlanes?: Array<{
+      axis: 'x' | 'y' | 'z';
+      offset: number;
+      cutAngle?: number;
+    }>;
+    /**
+     * Hollow-vessel mode. When true the worker caps open boundary loops in
+     * the mesh before CSG so open pots/jars don't hard-fail. Omitted → false
+     * (legacy solid-part behavior). See GenerateMoldOptions.isHollow.
+     */
+    isHollow?: boolean;
   };
 };
 
@@ -73,8 +94,21 @@ export type WorkerResponse =
       type: 'result';
       id: number;
       payload: {
-        top: SerializedGeometry;
-        bottom: SerializedGeometry;
+        /**
+         * Mold pieces in stable order:
+         *   [0] = top half of the primary parting plane (carries sprue/vents)
+         *   [1] = bottom half of the primary plane (carries pin sockets)
+         *   [2..] = subdivisions from any additionalPlanes, in apply order
+         *
+         * Single-plane requests (no additionalPlanes) always produce a
+         * 2-element array so legacy callers can destructure as
+         * `const [top, bottom] = pieces`.
+         */
+        pieces: SerializedGeometry[];
+        /** Mesh validation log from the pre-flight repair pass. Always
+         *  present (even if no repairs were needed) so the main thread
+         *  can decide whether to surface a toast. */
+        repairs: MeshRepairLog;
       };
     }
   | {
@@ -110,12 +144,16 @@ export function collectTransferables(req: WorkerRequest): ArrayBufferLike[] {
 
 export function collectResultTransferables(res: WorkerResponse): ArrayBufferLike[] {
   if (res.type !== 'result') return [];
-  const { top, bottom } = res.payload;
-  const transfers: ArrayBufferLike[] = [top.positions.buffer, bottom.positions.buffer];
-  if (top.normals) transfers.push(top.normals.buffer);
-  if (bottom.normals) transfers.push(bottom.normals.buffer);
-  if (top.index) transfers.push(top.index.buffer);
-  if (bottom.index) transfers.push(bottom.index.buffer);
+  // Walk every piece — N-piece molds can carry 2..2^(planes+1) pieces.
+  // Each one's positions/normals/index buffers (if present) need to be
+  // listed as transferable so postMessage zero-copies them across the
+  // worker boundary instead of structured-cloning megabytes of vertex data.
+  const transfers: ArrayBufferLike[] = [];
+  for (const piece of res.payload.pieces) {
+    transfers.push(piece.positions.buffer);
+    if (piece.normals) transfers.push(piece.normals.buffer);
+    if (piece.index) transfers.push(piece.index.buffer);
+  }
   return transfers;
 }
 

@@ -36,6 +36,22 @@ import { planeFromBox, type PlaneEquation } from './planeGeometry';
 export const DRAFT_OK_THRESHOLD = 0.2;
 /** Score at/below which a face is considered undercut. */
 export const DRAFT_UNDERCUT_THRESHOLD = 0.0;
+/**
+ * Score below which a face is a TRUE undercut — genuinely back-facing
+ * relative to the puller, i.e. it physically locks the part into the mold.
+ *
+ * This is deliberately stricter (more negative) than DRAFT_UNDERCUT_THRESHOLD
+ * (0.0). The heatmap paints everything at or below 0 as red, which lumps
+ * together two very different things:
+ *   • score ≈ 0  — a vertical silhouette wall (the parting-line edge of any
+ *                  convex shape). Demolds with friction; NOT a lock.
+ *   • score < 0  — a face pointing back toward the mold; a real lock-in.
+ * Auto-detect should avoid the second kind, not the first — otherwise it
+ * over-penalizes the unavoidable silhouette walls every convex shape has.
+ * The small negative margin keeps near-vertical numerical noise out of the
+ * "true undercut" bucket.
+ */
+export const STRICT_UNDERCUT_THRESHOLD = -0.05;
 
 export const DRAFT_COLORS = {
   // Tailwind-adjacent hues chosen for high contrast against the viewport bg
@@ -105,7 +121,7 @@ function getNonIndexedPositions(source: THREE.BufferGeometry): Float32Array {
 function iterateClassifications(
   positions: Float32Array,
   plane: PlaneEquation,
-  visit: (cls: DraftClass) => void,
+  visit: (cls: DraftClass, score: number) => void,
 ): void {
   const triCount = positions.length / 9;
 
@@ -149,7 +165,7 @@ function iterateClassifications(
     const faceDotPlane = n.x * planeNx + n.y * planeNy + n.z * planeNz;
     const score = sign * faceDotPlane;
 
-    visit(classifyScore(score));
+    visit(classifyScore(score), score);
   }
 }
 
@@ -238,4 +254,39 @@ export function summarizeClassification(
   });
 
   return { green, yellow, red, total: triCount };
+}
+
+/**
+ * Fraction of faces that are TRUE undercuts (score < STRICT_UNDERCUT_THRESHOLD)
+ * for the given parting plane — i.e. faces that physically lock the part into
+ * the mold. Unlike `summarizeClassification().red`, this excludes the
+ * vertical silhouette walls (score ≈ 0) that every convex shape has, so it's
+ * the right signal for "would this parting plane cause lock-in?".
+ *
+ * Returns a value in [0, 1]. 0 means fully demoldable along this plane
+ * (convex shapes always return 0 for any axis-aligned cut). Used by
+ * autoDetectPlane to choose planes that avoid lock-in.
+ *
+ * Pure over the geometry; shares the non-indexed-positions cache with the
+ * heatmap and summary paths, so no extra allocation per call.
+ */
+export function undercutFraction(
+  source: THREE.BufferGeometry,
+  axis: Axis,
+  offset: number,
+  bbox: THREE.Box3,
+  cutAngle = 0,
+): number {
+  const positions = getNonIndexedPositions(source);
+  const triCount = positions.length / 9;
+  if (triCount === 0) return 0;
+
+  const plane = planeFromBox(bbox, axis, offset, cutAngle);
+
+  let undercuts = 0;
+  iterateClassifications(positions, plane, (_cls, score) => {
+    if (score < STRICT_UNDERCUT_THRESHOLD) undercuts++;
+  });
+
+  return undercuts / triCount;
 }

@@ -15,6 +15,7 @@ import {
   deserializeGeometry,
   collectTransferables,
   type WorkerRequest,
+  type WorkerResponse,
 } from './workerProtocol';
 
 describe('workerProtocol — cutAngle wire schema', () => {
@@ -176,6 +177,63 @@ describe('workerProtocol — transferables list', () => {
       },
     };
     expect('sprueOverride' in req.payload).toBe(false);
+  });
+
+  it('result payload carries the mesh-repair log (typecheck-level)', () => {
+    // Pre-flight mesh validator (validateMesh) returns a repair log that
+    // generateMold threads through to the worker response. If this field
+    // gets renamed or stripped, the UI loses its "we fixed N triangles"
+    // toast and bad-mesh diagnostics regress to silent. Wire-level shield.
+    const res: WorkerResponse = {
+      type: 'result',
+      id: 1,
+      payload: {
+        pieces: [
+          { positions: new Float32Array([0, 0, 0]) },
+          { positions: new Float32Array([0, 0, 0]) },
+        ],
+        repairs: {
+          nonFiniteTriangles: 1,
+          collapsedTriangles: 2,
+          degenerateTriangles: 3,
+          closedHoles: 0,
+          inputTriangles: 100,
+          outputTriangles: 94,
+        },
+      },
+    };
+    if (res.type === 'result') {
+      expect(res.payload.repairs.nonFiniteTriangles).toBe(1);
+      expect(res.payload.repairs.outputTriangles).toBe(94);
+      // pieces is always an array — the legacy 1-plane case has length 2.
+      expect(res.payload.pieces).toHaveLength(2);
+    }
+  });
+
+  it('result payload pieces array can carry more than 2 entries (N-piece molds)', () => {
+    // With additionalPlanes, the worker can return any number of pieces.
+    // This shield catches a regression where the protocol gets re-narrowed
+    // back to a top/bottom shape (which was the design before sequential
+    // cuts shipped — easy to accidentally re-introduce during cleanups).
+    const res: WorkerResponse = {
+      type: 'result',
+      id: 1,
+      payload: {
+        pieces: [
+          { positions: new Float32Array([0, 0, 0]) },
+          { positions: new Float32Array([0, 0, 0]) },
+          { positions: new Float32Array([0, 0, 0]) },
+          { positions: new Float32Array([0, 0, 0]) },
+        ],
+        repairs: {
+          nonFiniteTriangles: 0, collapsedTriangles: 0, degenerateTriangles: 0,
+          closedHoles: 0, inputTriangles: 0, outputTriangles: 0,
+        },
+      },
+    };
+    if (res.type === 'result') {
+      expect(res.payload.pieces).toHaveLength(4);
+    }
   });
 
   it('cutAngle is a plain number — not transferable, not in the list', () => {

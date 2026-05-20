@@ -54,7 +54,7 @@ ctx.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
       new THREE.Vector3(...req.payload.bboxMax),
     );
 
-    const { top, bottom } = await generateMold(
+    const { pieces, repairs } = await generateMold(
       geo,
       bbox,
       req.payload.axis,
@@ -66,6 +66,8 @@ ctx.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
         moldBoxShape: req.payload.moldBoxShape,
         cutAngle: req.payload.cutAngle,
         sprueOverride: req.payload.sprueOverride,
+        additionalPlanes: req.payload.additionalPlanes,
+        isHollow: req.payload.isHollow,
       },
     );
 
@@ -73,8 +75,8 @@ ctx.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
       type: 'result',
       id: req.id,
       payload: {
-        top: serializeGeometry(top),
-        bottom: serializeGeometry(bottom),
+        pieces: pieces.map(serializeGeometry),
+        repairs,
       },
     };
 

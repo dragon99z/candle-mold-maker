@@ -1,3 +1,7 @@
+// @vitest-environment node
+//
+// (See stepExporter.test.ts header for why this directive is needed.)
+//
 // Integration test: generateMold → exportSTEP on realistic geometry.
 //
 // Why this file exists: stepExporter.test.ts proves exportSTEP can handle a
@@ -89,14 +93,14 @@ describe('generateMold → exportSTEP — end-to-end', () => {
 
       // Sanity — the upstream integration test asserts these, but if they
       // ever regress silently the STEP assertions below would be misleading.
-      expect(mold.top.attributes.position.count).toBeGreaterThan(0);
-      expect(mold.bottom.attributes.position.count).toBeGreaterThan(0);
+      expect(mold.pieces[0].attributes.position.count).toBeGreaterThan(0);
+      expect(mold.pieces[1].attributes.position.count).toBeGreaterThan(0);
 
-      const topBuf = await exportSTEP(mold.top);
+      const topBuf = await exportSTEP(mold.pieces[0]);
       const topText = assertValidStep(topBuf);
       expect(countDataEntities(topText)).toBeGreaterThan(10);
 
-      const bottomBuf = await exportSTEP(mold.bottom);
+      const bottomBuf = await exportSTEP(mold.pieces[1]);
       const bottomText = assertValidStep(bottomBuf);
       expect(countDataEntities(bottomText)).toBeGreaterThan(10);
     },
@@ -114,7 +118,7 @@ describe('generateMold → exportSTEP — end-to-end', () => {
       const { geometry, bbox } = await buildCubeGeometry(20);
       const mold = await generateMold(geometry, bbox, 'z', 0.5, { cutAngle: 15 });
 
-      const buf = await exportSTEP(mold.top);
+      const buf = await exportSTEP(mold.pieces[0]);
       const text = assertValidStep(buf);
       expect(countDataEntities(text)).toBeGreaterThan(10);
     },

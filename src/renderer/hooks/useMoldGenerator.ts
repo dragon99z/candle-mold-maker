@@ -9,6 +9,7 @@ import {
   type WorkerRequest,
   type WorkerResponse,
 } from '../mold/workerProtocol';
+import type { MeshRepairLog } from '../mold/validateMesh';
 import {
   collectRequestTransferables as collectStepRequestTransferables,
   type StepExportRequest,
@@ -111,8 +112,28 @@ export function useMoldGenerator() {
         cutAngle?: number;
         /** User-specified sprue lateral coords (omitted → auto-placement). */
         sprueOverride?: { a: number; b: number };
+        /** Additional parting planes applied after the primary cut. Each
+         *  one cuts every existing piece into two, so total piece count
+         *  can grow up to 2^(1+additionalPlanes.length). Sprue/pins
+         *  attach only to the primary plane's halves. */
+        additionalPlanes?: Array<{
+          axis: Axis;
+          offset: number;
+          cutAngle?: number;
+        }>;
+        /** Hollow-vessel mode — caps open boundary loops before CSG so open
+         *  pots/jars don't hard-fail. See generateMold's isHollow. */
+        isHollow?: boolean;
       } = {},
-    ): Promise<{ top: THREE.BufferGeometry; bottom: THREE.BufferGeometry }> => {
+    ): Promise<{
+      /** Mold pieces in stable order: [0]=top of primary, [1]=bottom of
+       *  primary, [2..]=subdivisions from additionalPlanes. Always >=2. */
+      pieces: THREE.BufferGeometry[];
+      /** Mesh validation log from the worker's pre-flight repair pass.
+       *  Always present. Callers can pass it to summarizeRepairs() to
+       *  get a user-facing toast string, or ignore it. */
+      repairs: MeshRepairLog;
+    }> => {
       const worker = getWorker();
       const id = ++requestIdRef.current;
 
@@ -145,6 +166,8 @@ export function useMoldGenerator() {
           sprueDiameterMm: options.sprueDiameterMm,
           moldBoxShape: options.moldBoxShape,
           sprueOverride: options.sprueOverride,
+          additionalPlanes: options.additionalPlanes,
+          isHollow: options.isHollow,
         },
       };
 
@@ -162,8 +185,8 @@ export function useMoldGenerator() {
           }
 
           resolve({
-            top: deserializeGeometry(res.payload.top),
-            bottom: deserializeGeometry(res.payload.bottom),
+            pieces: res.payload.pieces.map(deserializeGeometry),
+            repairs: res.payload.repairs,
           });
         };
 
@@ -287,13 +310,22 @@ export function useMoldGenerator() {
    * fast-path and skips the clone entirely.
    */
   const exportFiles = useCallback(async (
-    topGeo: THREE.BufferGeometry,
-    bottomGeo: THREE.BufferGeometry,
+    pieces: THREE.BufferGeometry[],
     fileName: string,
     format: 'stl' | 'obj' | '3mf' | 'step',
     scale: number = 1.0,
   ) => {
     const baseName = (fileName.replace(/\.[^.]+$/, '') || 'mold');
+
+    // Filename suffix per piece. For the legacy 2-piece case we keep the
+    // familiar `_top` / `_bottom` names — users have muscle memory for them
+    // and any existing print-prep workflow expects them. Anything beyond
+    // 2 pieces (sequential additional cuts) gets `_part_N` numbering
+    // because there's no obvious "top vs side vs back" semantic to pick.
+    const suffixFor = (i: number): string => {
+      if (pieces.length === 2) return i === 0 ? 'top' : 'bottom';
+      return `part_${i + 1}`;
+    };
 
     // Reset cancel state for STEP exports. A previous cancelled export must
     // not poison this fresh attempt — and re-arming on every export, not
@@ -361,16 +393,20 @@ export function useMoldGenerator() {
       }
     };
 
-    await exportGeometry(topGeo, 'top');
-    // Check the cancel flag between halves — a user clicking cancel during
-    // the first 25s of STEP export shouldn't be punished with another 25s of
-    // unwanted compute. Throw so handleExport's catch surfaces it as an error.
-    if (format === 'step' && stepExportCancelledRef.current) {
-      throw new Error('Export cancelled');
+    // Loop over all pieces. For 1-plane molds this is exactly the legacy
+    // top→bottom flow; for N-piece molds it produces N files. Cancel-between
+    // and the inter-download delay still apply between every adjacent pair.
+    for (let i = 0; i < pieces.length; i++) {
+      await exportGeometry(pieces[i], suffixFor(i));
+      if (format === 'step' && stepExportCancelledRef.current) {
+        throw new Error('Export cancelled');
+      }
+      // Don't pause after the LAST piece — the delay only exists to keep
+      // browsers from rate-limiting back-to-back downloads.
+      if (i < pieces.length - 1) {
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
     }
-    // Browsers block rapid successive downloads — small delay between them
-    await new Promise(resolve => setTimeout(resolve, 500));
-    await exportGeometry(bottomGeo, 'bottom');
   }, [exportStepViaWorker]);
 
   return { generateMold, exportFiles, cancelStepExport, autoDetectPlane };

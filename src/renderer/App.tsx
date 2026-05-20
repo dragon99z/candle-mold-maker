@@ -13,6 +13,7 @@ import type { Axis, MoldBoxShape } from './types';
 import { colors, radii, spacing, fontSizes, focusVisibleCss } from './theme';
 import { WALL_THICKNESS_RATIO, CLEARANCE_MM, SPRUE_DIAMETER_MM } from './mold/constants';
 import { translateStepError } from './mold/stepExportErrors';
+import { summarizeRepairs } from './mold/validateMesh';
 import { useTelemetry } from './services/useTelemetry';
 import { buildEvent } from './services/telemetryEvents';
 import FirstRunTelemetryModal from './components/FirstRunTelemetryModal';
@@ -92,6 +93,14 @@ export interface GeneratedParams {
    * regenerate rather than silently leaving stale CSG on screen.
    */
   sprueOverride: { a: number; b: number } | null;
+  /** Additional sequential parting planes used at generate time. Snapshotted
+   *  in the result so the staleness check picks up adds, removes, or
+   *  individual axis/offset/cutAngle changes — same lifecycle as `cutAngle`
+   *  on the primary plane. Empty array for legacy 2-piece molds. */
+  additionalPlanes: Array<{ axis: Axis; offset: number; cutAngle: number }>;
+  /** Hollow-vessel mode in effect at generate time. Snapshotted for the
+   *  staleness check — toggling it must invalidate the current mold. */
+  isHollow: boolean;
 }
 
 export interface AppState {
@@ -127,8 +136,25 @@ export interface AppState {
   sprueOverride: { enabled: boolean; a: number; b: number };
   autoDetecting: boolean;
   moldGenerated: boolean;
-  topMold: THREE.BufferGeometry | null;
-  bottomMold: THREE.BufferGeometry | null;
+  /**
+   * Mold pieces in stable order:
+   *   [0] = top half of the primary parting plane (carries sprue/vents)
+   *   [1] = bottom half of the primary plane (carries pin sockets)
+   *   [2..] = subdivisions from `additionalPlanes`, in apply order.
+   * Empty array when no mold has been generated yet. Always >= 2 after
+   * a successful generate.
+   */
+  moldPieces: THREE.BufferGeometry[];
+  /**
+   * Sequential cuts beyond the primary parting plane. Each entry adds
+   * one more split to every existing piece. Default empty = legacy
+   * 2-piece behavior. Editing this list does NOT regenerate the mold —
+   * the user must click Generate again, same as for any other plane param.
+   */
+  additionalPlanes: Array<{ axis: Axis; offset: number; cutAngle: number }>;
+  /** Hollow-vessel mode (Phase 1): caps open holes so open pots/jars stop
+   *  hard-failing. Does not yet generate a core — see generateMold.isHollow. */
+  isHollow: boolean;
   /** Params used to generate the current mold — null when no mold exists. */
   generatedParams: GeneratedParams | null;
   explodedView: boolean;
@@ -142,6 +168,10 @@ export interface AppState {
   boundingBox: THREE.Box3 | null;
   /** User-facing error message for load / generate / auto-detect failures. */
   errorMessage: string | null;
+  /** Non-error informational notice — e.g. "we auto-repaired N triangles in
+   *  your mesh." Visually distinct from errorMessage (amber, not red) and
+   *  dismissible. Cleared on next generate. */
+  infoMessage: string | null;
   /**
    * Uniform display/export scale applied to the part + generated mold. 1.0 = no
    * scaling (default). Applied non-destructively: the generated mold geometry
@@ -175,8 +205,9 @@ const initialState: AppState = {
   sprueOverride: { enabled: false, a: 0, b: 0 },
   autoDetecting: false,
   moldGenerated: false,
-  topMold: null,
-  bottomMold: null,
+  moldPieces: [],
+  additionalPlanes: [],
+  isHollow: false,
   generatedParams: null,
   explodedView: true,
   showOriginal: true,
@@ -185,6 +216,7 @@ const initialState: AppState = {
   generating: false,
   boundingBox: null,
   errorMessage: null,
+  infoMessage: null,
   scale: 1.0,
   selectedPrinterId: null,
 };
@@ -237,15 +269,15 @@ export default function App() {
     return () => { g?.dispose(); };
   }, [state.originalGeometry]);
 
+  // Dispose every mold piece's GPU buffers when the array reference changes
+  // (i.e. on a fresh Generate, or when the user clears the model). Capturing
+  // the array at effect-time means the cleanup disposes the OLD pieces, not
+  // the new ones — same pattern as the topMold/bottomMold effects this
+  // replaced, just generalized to N pieces.
   useEffect(() => {
-    const g = state.topMold;
-    return () => { g?.dispose(); };
-  }, [state.topMold]);
-
-  useEffect(() => {
-    const g = state.bottomMold;
-    return () => { g?.dispose(); };
-  }, [state.bottomMold]);
+    const pieces = state.moldPieces;
+    return () => { pieces.forEach(p => p.dispose()); };
+  }, [state.moldPieces]);
 
   /**
    * Commit a freshly-parsed geometry to app state. Shared between the
@@ -343,7 +375,7 @@ export default function App() {
     // WASM is a singleton — running two CSG graphs in parallel can corrupt it.
     if (state.generating) return;
 
-    setState(prev => ({ ...prev, generating: true, errorMessage: null }));
+    setState(prev => ({ ...prev, generating: true, errorMessage: null, infoMessage: null }));
 
     // Snapshot params at call time so the result we later commit is tagged
     // with the params actually used, even if the user changes them mid-flight.
@@ -360,6 +392,11 @@ export default function App() {
       sprueDiameterMm: state.sprueDiameterMm,
       moldBoxShape: state.moldBoxShape,
       sprueOverride: activeSprueOverride,
+      // Snapshot the current additional planes — same staleness contract as
+      // every other field. We deep-clone the entries so mutating the live
+      // state.additionalPlanes can't retroactively change generatedParams.
+      additionalPlanes: state.additionalPlanes.map(p => ({ ...p })),
+      isHollow: state.isHollow,
     };
 
     try {
@@ -375,17 +412,28 @@ export default function App() {
           moldBoxShape: params.moldBoxShape,
           cutAngle: params.cutAngle,
           sprueOverride: params.sprueOverride ?? undefined,
+          additionalPlanes: params.additionalPlanes.length > 0
+            ? params.additionalPlanes
+            : undefined,
+          isHollow: params.isHollow,
         },
       );
 
+      // Surface a non-blocking info banner if the pre-flight mesh validator
+      // had to drop bad triangles. summarizeRepairs returns null when nothing
+      // was repaired, so clean meshes don't trigger the banner. Helps users
+      // learn what's wrong with their source files without blocking the
+      // generation they just succeeded at.
+      const repairNote = summarizeRepairs(result.repairs);
+
       setState(prev => ({
         ...prev,
-        topMold: result.top,
-        bottomMold: result.bottom,
+        moldPieces: result.pieces,
         moldGenerated: true,
         generatedParams: params,
         generating: false,
         showOriginal: false,
+        infoMessage: repairNote,
       }));
       // Telemetry: mold_generated (success). `axisUsed` lets us spot whether
       // Z dominates (it will) or any axis is unexpectedly common — a signal
@@ -424,7 +472,8 @@ export default function App() {
     state.originalGeometry, state.boundingBox,
     state.axis, state.planeOffset, state.cutAngle,
     state.wallThicknessRatio, state.clearanceMm, state.sprueDiameterMm,
-    state.sprueOverride,
+    state.moldBoxShape, state.sprueOverride,
+    state.additionalPlanes, state.isHollow,
     state.generating, generateMold, telemetry,
   ]);
 
@@ -459,7 +508,7 @@ export default function App() {
   }, [state.originalGeometry, state.autoDetecting, autoDetectPlane, telemetry]);
 
   const handleExport = useCallback(async (format: 'stl' | 'obj' | '3mf' | 'step') => {
-    if (!state.topMold || !state.bottomMold) return;
+    if (state.moldPieces.length === 0) return;
     // STEP runs for ~60s in a worker — flip the busy flag so the panel can
     // disable the other formats and swap the STEP button for a Cancel button.
     // Other formats finish in <100ms; not worth a re-render storm for them.
@@ -469,7 +518,7 @@ export default function App() {
       // matches what the user sees in the viewport (where the scale is
       // applied via a <group scale> wrapper). Scale 1.0 is the no-op path.
       await exportFiles(
-        state.topMold, state.bottomMold, state.fileName, format, state.scale,
+        state.moldPieces, state.fileName, format, state.scale,
       );
       // Telemetry: file_exported (success only — we don't event failures here
       // because export failures are extremely rare and the signal we actually
@@ -499,7 +548,7 @@ export default function App() {
     } finally {
       if (format === 'step') setStepExporting(false);
     }
-  }, [state.topMold, state.bottomMold, state.fileName, state.scale, exportFiles, telemetry]);
+  }, [state.moldPieces, state.fileName, state.scale, exportFiles, telemetry]);
 
   const handleCancelStepExport = useCallback(() => {
     cancelStepExport();
@@ -511,6 +560,10 @@ export default function App() {
 
   const clearError = useCallback(() => {
     setState(prev => ({ ...prev, errorMessage: null }));
+  }, []);
+
+  const clearInfo = useCallback(() => {
+    setState(prev => ({ ...prev, infoMessage: null }));
   }, []);
 
   // ── Global keyboard shortcuts ──
@@ -688,25 +741,20 @@ export default function App() {
                 />
               )}
 
-              {state.moldGenerated && state.topMold && (
+              {state.moldGenerated && state.moldPieces.map((piece, i) => (
                 <ModelViewer
-                  geometry={state.topMold}
-                  color="#5b9bd5"
+                  key={i}
+                  geometry={piece}
+                  color={getPieceColor(i)}
                   opacity={0.85}
-                  position={state.explodedView ? getExplodeOffset(state.axis, 1, state.boundingBox!) : [0, 0, 0]}
+                  position={
+                    state.explodedView
+                      ? getExplodeOffsetForPiece(state.axis, i, state.boundingBox!)
+                      : [0, 0, 0]
+                  }
                   wireframe={state.wireframe}
                 />
-              )}
-
-              {state.moldGenerated && state.bottomMold && (
-                <ModelViewer
-                  geometry={state.bottomMold}
-                  color="#e07070"
-                  opacity={0.85}
-                  position={state.explodedView ? getExplodeOffset(state.axis, -1, state.boundingBox!) : [0, 0, 0]}
-                  wireframe={state.wireframe}
-                />
-              )}
+              ))}
 
               {showPartingPlaneIndicator && (
                 <PartingPlane
@@ -716,6 +764,22 @@ export default function App() {
                   cutAngle={state.cutAngle}
                 />
               )}
+
+              {/* Preview quads for the additional sequential cuts. Same
+                  visibility gate as the primary plane (only shown before
+                  generation, or while editing). Lets the user SEE where
+                  every additional cut will land before clicking Generate
+                  — otherwise editing additional planes feels like flying
+                  blind. */}
+              {showPartingPlaneIndicator && state.additionalPlanes.map((plane, i) => (
+                <PartingPlane
+                  key={`extra-${i}`}
+                  axis={plane.axis}
+                  offset={plane.offset}
+                  boundingBox={state.boundingBox!}
+                  cutAngle={plane.cutAngle}
+                />
+              ))}
             </group>
 
             <OrbitControls makeDefault />
@@ -754,6 +818,47 @@ export default function App() {
                   marginLeft: spacing.lg,
                 }}
                 aria-label="Dismiss error"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {/* Info banner: non-blocking notice from the pre-flight mesh
+              validator — surfaces "we auto-repaired N triangles" so users
+              know to clean their source files. Stacks BELOW the error
+              banner if both happen to be visible (errors take precedence
+              on read order). Amber, not red, so users can tell at a
+              glance this was successful work, not a failure. */}
+          {state.infoMessage && (
+            <div
+              role="status"
+              style={{
+                position: 'absolute',
+                top: state.errorMessage ? spacing.lg + 56 : spacing.lg,
+                left: spacing.lg, right: spacing.lg,
+                background: colors.infoBg, color: colors.textPrimary,
+                padding: `${spacing.md}px ${spacing.lg}px`,
+                borderRadius: radii.lg,
+                display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                boxShadow: '0 4px 12px rgba(0,0,0,0.3)',
+                fontSize: fontSizes.md,
+                zIndex: 10,
+              }}
+            >
+              <span>{state.infoMessage}</span>
+              <button
+                type="button"
+                onClick={clearInfo}
+                style={{
+                  background: 'transparent', color: colors.textPrimary,
+                  border: `1px solid ${colors.textPrimary}`,
+                  borderRadius: radii.sm,
+                  padding: `${spacing.xs}px ${spacing.sm + 2}px`,
+                  cursor: 'pointer', fontSize: fontSizes.xs,
+                  marginLeft: spacing.lg,
+                }}
+                aria-label="Dismiss notice"
               >
                 Dismiss
               </button>
@@ -877,6 +982,25 @@ export default function App() {
           onAxisChange={(axis: Axis) => setState(prev => ({ ...prev, axis }))}
           onOffsetChange={(offset: number) => setState(prev => ({ ...prev, planeOffset: offset }))}
           onCutAngleChange={(cutAngle: number) => setState(prev => ({ ...prev, cutAngle }))}
+          onAddAdditionalPlane={() => setState(prev => ({
+            ...prev,
+            // New cut defaults to the same axis as the primary plane at
+            // 50% offset, no tilt — a sensible "you can see it immediately"
+            // starting point. The user nudges from there.
+            additionalPlanes: [
+              ...prev.additionalPlanes,
+              { axis: prev.axis, offset: 0.5, cutAngle: 0 },
+            ],
+          }))}
+          onRemoveAdditionalPlane={(index: number) => setState(prev => ({
+            ...prev,
+            additionalPlanes: prev.additionalPlanes.filter((_, i) => i !== index),
+          }))}
+          onAdditionalPlaneChange={(index, plane) => setState(prev => ({
+            ...prev,
+            additionalPlanes: prev.additionalPlanes.map((p, i) => i === index ? plane : p),
+          }))}
+          onToggleHollow={(isHollow: boolean) => setState(prev => ({ ...prev, isHollow }))}
           onSprueOverrideToggle={(enabled: boolean) => setState(prev => ({
             ...prev,
             sprueOverride: { ...prev.sprueOverride, enabled },
@@ -1111,14 +1235,62 @@ function LegendRow({ color, label }: { color: string; label: string }) {
   );
 }
 
-function getExplodeOffset(axis: Axis, direction: number, bbox: THREE.Box3): [number, number, number] {
+/**
+ * Exploded-view offset for piece N in an N-piece mold.
+ *
+ * For 2-piece molds (the legacy case) this reduces to:
+ *   piece 0 → +1 along primary axis
+ *   piece 1 → -1 along primary axis
+ * — identical to the old getExplodeOffset(axis, ±1) calls it replaced.
+ *
+ * For N>2: alternates ±along the primary axis with growing magnitude, so
+ * additional pieces fan out as a "comb" past the primary halves rather
+ * than colliding with them. We don't try to honour the actual
+ * additional-plane normals here — that would need per-piece-of-origin
+ * tracking through the CSG path. The fan view is good enough as a
+ * "see all the pieces" gesture; users do per-piece inspection by
+ * exporting to STL anyway.
+ *
+ *   index 0 → primary direction +1, magnitude 1
+ *   index 1 → primary direction -1, magnitude 1
+ *   index 2 → primary direction +1, magnitude 2
+ *   index 3 → primary direction -1, magnitude 2
+ *   ...
+ */
+function getExplodeOffsetForPiece(
+  axis: Axis,
+  index: number,
+  bbox: THREE.Box3,
+): [number, number, number] {
+  const direction = index % 2 === 0 ? 1 : -1;
+  // Magnitude grows every PAIR of pieces — pieces 0 & 1 at 1×, pieces 2 & 3
+  // at 2×, etc. Math.floor(index / 2) + 1 gives that "ring" distance.
+  const ring = Math.floor(index / 2) + 1;
   const size = new THREE.Vector3();
   bbox.getSize(size);
-  const dist = Math.max(size.x, size.y, size.z) * EXPLODE_OFFSET_RATIO;
-
+  const dist = Math.max(size.x, size.y, size.z) * EXPLODE_OFFSET_RATIO * ring;
   switch (axis) {
     case 'x': return [direction * dist, 0, 0];
     case 'y': return [0, direction * dist, 0];
     case 'z': return [0, 0, direction * dist];
   }
+}
+
+/**
+ * Cycle through a small palette so each piece gets a distinct colour. The
+ * first two entries are the legacy top/bottom colours so 2-piece molds
+ * look exactly like they used to. Beyond two pieces we use distinguishable
+ * hues that don't collide with the model's blue (#6c9bcf).
+ */
+const PIECE_COLORS = [
+  '#5b9bd5', // top — legacy blue
+  '#e07070', // bottom — legacy red
+  '#7bc77b', // green
+  '#d9a14e', // orange
+  '#a980d6', // purple
+  '#54bcb8', // teal
+] as const;
+
+function getPieceColor(index: number): string {
+  return PIECE_COLORS[index % PIECE_COLORS.length];
 }

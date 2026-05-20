@@ -13,6 +13,21 @@ interface ControlPanelProps {
   onOffsetChange: (offset: number) => void;
   /** Tilt the parting plane around its hinge axis. Degrees. Gated by ENABLE_OBLIQUE_PLANES. */
   onCutAngleChange: (cutAngle: number) => void;
+  /** Append a new additional cut. Default values match the primary
+   *  plane's defaults so the user immediately sees a reasonable preview. */
+  onAddAdditionalPlane: () => void;
+  /** Remove the additional cut at the given index. */
+  onRemoveAdditionalPlane: (index: number) => void;
+  /** Replace the additional cut at the given index with new values.
+   *  Used by axis selector + offset slider + cutAngle slider for each
+   *  cut row in the Additional Cuts section. */
+  onAdditionalPlaneChange: (
+    index: number,
+    plane: { axis: Axis; offset: number; cutAngle: number },
+  ) => void;
+  /** Toggle hollow-vessel mode (caps open holes so open pots/jars don't
+   *  hard-fail). Phase 1 — no core generation yet. */
+  onToggleHollow: (isHollow: boolean) => void;
   /** Toggle custom (manual) sprue placement on/off. When off the engine
    *  falls back to auto-placement (area-weighted surface centroid). */
   onSprueOverrideToggle: (enabled: boolean) => void;
@@ -67,9 +82,11 @@ interface ControlPanelProps {
 // - Sprue diameter: ABSOLUTE mm top-diameter (roadmap #13). 4 mm floor (below
 //   that the pour is impractical for a hand-held bottle), 25 mm ceiling
 //   (beyond that you're wasting material and the sprue dominates the mold).
+// Wall-thickness bounds stay as RATIOS of the model's max extent (the
+// internal source of truth). The slider PRESENTS these as mm by multiplying
+// by the loaded model's extent — see wallMmMin/wallMmMax in the component.
 const WALL_THICKNESS_MIN = 0.03;
 const WALL_THICKNESS_MAX = 0.20;
-const RATIO_STEP = 0.005;
 const CLEARANCE_MIN_MM = 0.05;
 const CLEARANCE_MAX_MM = 1.0;
 const CLEARANCE_STEP_MM = 0.05;
@@ -200,6 +217,8 @@ const styles = {
 
 export default function ControlPanel({
   state, onLoadFile, onAxisChange, onOffsetChange, onCutAngleChange,
+  onAddAdditionalPlane, onRemoveAdditionalPlane, onAdditionalPlaneChange,
+  onToggleHollow,
   onSprueOverrideToggle, onSprueOverrideAChange, onSprueOverrideBChange,
   onWallThicknessChange, onClearanceChange, onSprueDiameterChange, onMoldBoxShapeChange, onResetDimensions,
   onGenerate, onAutoDetect, onExport,
@@ -237,6 +256,23 @@ export default function ControlPanel({
     suggestedScale !== null && Math.abs(state.scale - suggestedScale) > 0.001;
   const scaleDiffersFromDefault = Math.abs(state.scale - 1.0) > 0.001;
 
+  // ── Wall thickness: mm display, ratio under the hood ────────────────
+  // Users think in absolute mm — "a 3mm wall" is concrete; "8% of model
+  // extent" is not. So the slider presents and accepts mm, derived from the
+  // loaded model's largest dimension, and converts back to a ratio on change.
+  // The ratio stays the source of truth (generateMold, printerFit, and the
+  // worker protocol all consume the ratio unchanged), which has the happy
+  // side effect that the wall still scales sensibly when you load a model of
+  // a different size. wallMaxExtent is 0 before a model loads; the Dimensions
+  // section is model-gated so the slider never renders in that state, but we
+  // guard the division anyway.
+  const wallMaxExtent = partBbox
+    ? Math.max(partBbox.x, partBbox.y, partBbox.z)
+    : 0;
+  const wallThicknessMm = state.wallThicknessRatio * wallMaxExtent;
+  const wallMmMin = WALL_THICKNESS_MIN * wallMaxExtent;
+  const wallMmMax = WALL_THICKNESS_MAX * wallMaxExtent;
+
   // The reset link is only meaningful when something has actually been changed.
   // Hiding it when already-at-defaults avoids the dead-button confusion where
   // clicking it does nothing.
@@ -251,6 +287,20 @@ export default function ControlPanel({
   // CTA should invite regeneration. When identical, there's nothing to do —
   // disable the button rather than let the user kick off redundant CSG work
   // that takes several seconds.
+  // Deep equality on the additional-planes list. We can't use === because
+  // any UI edit (add, delete, axis change, slider drag) creates fresh
+  // objects; we want a "structurally equivalent" check so the button only
+  // says "Regenerate" when the actual values differ. Length-then-fields
+  // ordering short-circuits in the common "same length, same values" case.
+  const additionalPlanesChanged =
+    state.generatedParams !== null && (
+      state.generatedParams.additionalPlanes.length !== state.additionalPlanes.length ||
+      state.generatedParams.additionalPlanes.some((p, i) => {
+        const cur = state.additionalPlanes[i];
+        return p.axis !== cur.axis || p.offset !== cur.offset || p.cutAngle !== cur.cutAngle;
+      })
+    );
+
   const paramsChanged = state.generatedParams !== null && (
     state.generatedParams.axis !== state.axis ||
     state.generatedParams.offset !== state.planeOffset ||
@@ -258,7 +308,9 @@ export default function ControlPanel({
     state.generatedParams.wallThicknessRatio !== state.wallThicknessRatio ||
     state.generatedParams.clearanceMm !== state.clearanceMm ||
     state.generatedParams.sprueDiameterMm !== state.sprueDiameterMm ||
-    state.generatedParams.moldBoxShape !== state.moldBoxShape
+    state.generatedParams.moldBoxShape !== state.moldBoxShape ||
+    state.generatedParams.isHollow !== state.isHollow ||
+    additionalPlanesChanged
   );
 
   const primaryLabel = state.generating
@@ -356,6 +408,181 @@ export default function ControlPanel({
               />
             </div>
           )}
+
+          {/* Additional Cuts — sequential cuts beyond the primary parting
+              plane. Each entry adds one more split that subdivides every
+              existing piece. The primary plane carries the sprue and pins;
+              additional planes are pure topological cuts. Empty list (the
+              default) preserves the legacy 2-piece behavior exactly. */}
+          <div style={{ marginBottom: spacing.md }}>
+            <div style={{
+              ...styles.label,
+              marginBottom: spacing.xs,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+            }}>
+              <span>
+                Additional Cuts
+                <span style={{ color: colors.textDim, fontWeight: 400, marginLeft: spacing.xs }}>
+                  ({state.additionalPlanes.length === 0
+                    ? '2 pieces'
+                    : `${(state.additionalPlanes.length + 1) * 2} pieces max`})
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={onAddAdditionalPlane}
+                style={{
+                  background: 'transparent',
+                  color: colors.primary,
+                  border: `1px solid ${colors.primary}`,
+                  borderRadius: radii.sm,
+                  padding: `${spacing.xs}px ${spacing.sm}px`,
+                  cursor: 'pointer',
+                  fontSize: fontSizes.xs,
+                }}
+                aria-label="Add another parting cut"
+              >
+                + Add Cut
+              </button>
+            </div>
+
+            {state.additionalPlanes.map((plane, i) => (
+              <div
+                key={i}
+                style={{
+                  marginTop: spacing.sm,
+                  padding: spacing.sm,
+                  background: colors.viewportBg,
+                  borderRadius: radii.sm,
+                  border: `1px solid ${colors.borderSubtle}`,
+                }}
+              >
+                <div style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  marginBottom: spacing.xs,
+                }}>
+                  <span style={{ fontSize: fontSizes.xs, color: colors.textDim }}>
+                    Cut #{i + 2}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveAdditionalPlane(i)}
+                    style={{
+                      background: 'transparent',
+                      color: colors.textDim,
+                      border: 'none',
+                      cursor: 'pointer',
+                      fontSize: fontSizes.xs,
+                      padding: `${spacing.xs}px ${spacing.sm}px`,
+                    }}
+                    aria-label={`Remove cut ${i + 2}`}
+                  >
+                    Remove
+                  </button>
+                </div>
+
+                <div style={{ display: 'flex', gap: spacing.xs, marginBottom: spacing.xs }}>
+                  {(['x', 'y', 'z'] as Axis[]).map(a => (
+                    <button
+                      key={a}
+                      type="button"
+                      style={{
+                        ...styles.axisBtn(plane.axis === a),
+                        flex: 1,
+                        fontSize: fontSizes.xs,
+                        padding: `${spacing.xs}px 0`,
+                      }}
+                      onClick={() => onAdditionalPlaneChange(i, { ...plane, axis: a })}
+                      aria-pressed={plane.axis === a}
+                    >
+                      {a.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
+
+                <label style={{
+                  display: 'block',
+                  fontSize: fontSizes.xs,
+                  color: colors.textDim,
+                  marginBottom: spacing.xs,
+                }}>
+                  Position: {Math.round(plane.offset * 100)}%
+                </label>
+                <input
+                  type="range"
+                  min={0.05}
+                  max={0.95}
+                  step={0.01}
+                  value={plane.offset}
+                  onChange={e => onAdditionalPlaneChange(i, {
+                    ...plane,
+                    offset: parseFloat(e.target.value),
+                  })}
+                  style={styles.slider}
+                  aria-label={`Cut ${i + 2} position`}
+                />
+
+                {ENABLE_OBLIQUE_PLANES && (
+                  <>
+                    <label style={{
+                      display: 'block',
+                      fontSize: fontSizes.xs,
+                      color: colors.textDim,
+                      marginTop: spacing.xs,
+                      marginBottom: spacing.xs,
+                    }}>
+                      Tilt: {plane.cutAngle.toFixed(0)}°
+                    </label>
+                    <input
+                      type="range"
+                      min={0}
+                      max={MAX_CUT_ANGLE_DEGREES}
+                      step={1}
+                      value={plane.cutAngle}
+                      onChange={e => onAdditionalPlaneChange(i, {
+                        ...plane,
+                        cutAngle: parseFloat(e.target.value),
+                      })}
+                      style={styles.slider}
+                      aria-label={`Cut ${i + 2} tilt angle`}
+                    />
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+
+          {/* Hollow vessel mode — caps open boundary loops (the rim of an
+              open pot/jar) so the mesh becomes watertight and doesn't
+              hard-fail the CSG. Phase 1: capping only — no interior core
+              yet, so the cast is a SOLID version of the exterior. The helper
+              note sets that expectation honestly. */}
+          <div style={{ marginBottom: spacing.md }}>
+            <div style={styles.toggleRow}>
+              <span style={styles.label}>Hollow vessel (cap open holes)</span>
+              <ToggleSwitch
+                active={state.isHollow}
+                onClick={() => onToggleHollow(!state.isHollow)}
+                label="Hollow vessel mode"
+              />
+            </div>
+            {state.isHollow && (
+              <div style={{
+                marginTop: spacing.xs,
+                fontSize: fontSizes.xs,
+                color: colors.textDim,
+                lineHeight: 1.4,
+              }}>
+                Closes open rims so pots/jars stop failing. Note: this phase
+                casts a solid exterior — interior core generation is coming
+                in a later update.
+              </div>
+            )}
+          </div>
 
           {/* Sprue placement override — lets the user pin the sprue at a
               specific lateral (a, b) point in the current axis's frame. Auto
@@ -532,18 +759,30 @@ export default function ControlPanel({
 
           <div style={{ marginBottom: spacing.md }}>
             <label style={{ ...styles.label, marginBottom: spacing.xs, display: 'block' }}>
-              Wall Thickness: {Math.round(state.wallThicknessRatio * 1000) / 10}% of model extent
+              Wall Thickness: {wallThicknessMm.toFixed(1)} mm
+              <span style={{ color: colors.textDim, fontWeight: 400, marginLeft: spacing.xs }}>
+                ({Math.round(state.wallThicknessRatio * 1000) / 10}% of model extent)
+              </span>
             </label>
             <input
               type="range"
-              min={WALL_THICKNESS_MIN}
-              max={WALL_THICKNESS_MAX}
-              step={RATIO_STEP}
-              value={state.wallThicknessRatio}
-              onChange={e => onWallThicknessChange(parseFloat(e.target.value))}
+              min={wallMmMin}
+              max={wallMmMax}
+              // 0.1mm steps — the granularity casters actually care about. The
+              // ratio the slider maps to is continuous; we convert on change.
+              step={0.1}
+              value={wallThicknessMm}
+              onChange={e => {
+                const mm = parseFloat(e.target.value);
+                // Convert mm back to the internal ratio. Guard the divide for
+                // the (UI-gated, shouldn't-happen) no-model case.
+                onWallThicknessChange(
+                  wallMaxExtent > 0 ? mm / wallMaxExtent : state.wallThicknessRatio,
+                );
+              }}
               style={styles.slider}
-              aria-label="Wall thickness"
-              aria-valuetext={`${Math.round(state.wallThicknessRatio * 1000) / 10} percent of model extent`}
+              aria-label="Wall thickness in millimeters"
+              aria-valuetext={`${wallThicknessMm.toFixed(1)} millimeters`}
             />
           </div>
 

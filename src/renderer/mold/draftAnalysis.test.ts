@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import {
   buildDraftHeatmapGeometry,
   summarizeClassification,
+  undercutFraction,
   classifyScore,
   DRAFT_COLORS,
 } from './draftAnalysis';
@@ -237,5 +238,44 @@ describe('summarizeClassification', () => {
     expect(summary.green).toBe(1);
     expect(summary.red).toBe(1);
     expect(summary.yellow).toBe(0);
+  });
+});
+
+describe('undercutFraction (true lock-in, excludes vertical walls)', () => {
+  // The whole point of undercutFraction vs summarizeClassification().red is
+  // that it excludes score≈0 vertical silhouette walls and counts ONLY faces
+  // that point back toward the mold (score < STRICT_UNDERCUT_THRESHOLD).
+
+  it('counts a back-facing (overhang) triangle as an undercut', () => {
+    // Downward-facing triangle (normal -Y) sitting in the top half of a
+    // Y-split → pulled +Y into its own back → true undercut.
+    const tri = makeTriangle([0, 1, 0], [1, 1, 0], [0, 1, 1]);
+    const bbox = new THREE.Box3(new THREE.Vector3(0, -1, 0), new THREE.Vector3(1, 1, 1));
+    expect(undercutFraction(tri, 'y', 0.5, bbox)).toBeCloseTo(1.0);
+  });
+
+  it('does NOT count a vertical silhouette wall as an undercut', () => {
+    // Triangle with normal ±Z, classified against a Y-pull → dot = 0 → score
+    // = 0. summarizeClassification calls this "red", but it is a vertical wall,
+    // not a lock-in. undercutFraction must report 0.
+    const tri = makeTriangle([0, 1, 0], [1, 1, 0], [0, 2, 0]);
+    const bbox = new THREE.Box3(new THREE.Vector3(0, -1, 0), new THREE.Vector3(1, 2, 1));
+    // Sanity: the heatmap DOES paint it red...
+    expect(summarizeClassification(tri, 'y', 0.5, bbox).red).toBe(1);
+    // ...but it is NOT a true undercut.
+    expect(undercutFraction(tri, 'y', 0.5, bbox)).toBe(0);
+  });
+
+  it('returns 0 for a draftable (upward-facing) triangle', () => {
+    const tri = makeTriangle([0, 1, 0], [0, 1, 1], [1, 1, 0]); // normal +Y
+    const bbox = new THREE.Box3(new THREE.Vector3(0, -1, 0), new THREE.Vector3(1, 1, 1));
+    expect(undercutFraction(tri, 'y', 0.5, bbox)).toBe(0);
+  });
+
+  it('returns 0 for empty geometry', () => {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([]), 3));
+    const bbox = new THREE.Box3(new THREE.Vector3(0, 0, 0), new THREE.Vector3(1, 1, 1));
+    expect(undercutFraction(geo, 'y', 0.5, bbox)).toBe(0);
   });
 });

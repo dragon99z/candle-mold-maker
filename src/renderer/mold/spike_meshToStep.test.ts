@@ -1,3 +1,7 @@
+// @vitest-environment node
+//
+// (See stepExporter.test.ts header for why this directive is needed.)
+//
 // SPIKE v2: Manifold mesh → faceted BRep → STEP file.
 //
 // The v1 spike (spike_stepExport.test.ts) proved that OCP-native primitives

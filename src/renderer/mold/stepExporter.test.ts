@@ -1,3 +1,13 @@
+// @vitest-environment node
+//
+// Why node, not happy-dom (the suite default): exportSTEP loads opencascade.js
+// WASM via fs.readFileSync + path.resolve. happy-dom (browser-shaped) makes
+// Vite externalize node:path/node:fs to browser stubs, which strips named
+// exports — `resolve` ends up undefined and every test in here throws
+// "TypeError: resolve is not a function". Pinning this file to the node
+// environment skips the externalization entirely. Same fix sits at the top
+// of the spike_step* and stepExport.integration test files.
+//
 // Unit tests for exportSTEP. First test-run loads 66 MB of WASM, subsequent
 // runs in the same process are fast due to the ocpModule singleton. Kept in
 // its own file so the fast exporters.test.ts suite doesn't pay the WASM cost.

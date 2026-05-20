@@ -1,3 +1,8 @@
+// @vitest-environment node
+//
+// (See stepExporter.test.ts header for why this directive is needed —
+// fs.readFileSync + path.resolve don't survive happy-dom externalization.)
+//
 // SPIKE: verify opencascade.js v1.1.1 can produce a valid STEP file.
 //
 // Kill gate for the STEP export feature. We need to confirm THREE things
