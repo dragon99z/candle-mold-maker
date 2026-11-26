@@ -49,6 +49,15 @@ npm start
 - **Multi-Format Export** — STL, OBJ, and 3MF output for each half separately
 - **Exploded View** — Visualize mold halves separated
 
+## Candle Casting
+
+This fork is tuned for pouring candle wax:
+
+- **Wide pour sprue** (16 mm default, up to 40 mm) — wax shrinks as it cools, so the sprue doubles as the reservoir you top off.
+- **Candle wick holder** (toggle in the Mold Box section) — adds a small wick tube in the centre of the pour opening, joined to the sprue wall by two thin crossed beams. The tube tapers and the beams are roof-shaped, so poured wax runs off instead of pooling. Thread the wick through the tube and clip it above; no hole in the bottom, so nothing to seal. Needs a sprue of 8 mm or more, and the parting axis should run along the candle's height so the tube lands on the centre line.
+- **Print in PETG (or ASA/ABS)** — PLA softens around 55–60 °C, which is within pouring range for many waxes. Let wax cool to the low end of its pour temperature, and hold the halves together with clamps or rubber bands.
+- **Printer Fit** includes the Anycubic FDM (Kobra, Vyper, Mega, Chiron) and Photon resin lineups.
+
 ## Architecture
 
 - **React + TypeScript** — UI framework (strict mode)

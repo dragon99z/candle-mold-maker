@@ -114,6 +114,46 @@ function pointInTriangle2D(
 }
 
 /**
+ * Highest coordinate along `axisIdx` where the line parallel to that axis
+ * through (p, q) crosses the part's surface, or null if it misses the part.
+ * (p, q) are coordinates on axes (axisIdx+1)%3 and (axisIdx+2)%3. Used to
+ * start a sprue that runs along a different axis than the parting axis.
+ * O(triangles).
+ */
+export function topHitAlongAxis(
+  geometry: THREE.BufferGeometry,
+  axisIdx: number,
+  p: number,
+  q: number,
+): number | null {
+  const pos = geometry.attributes.position.array;
+  const index = geometry.index?.array;
+  const triCount = index ? index.length / 3 : pos.length / 9;
+  const u = (axisIdx + 1) % 3;
+  const v = (axisIdx + 2) % 3;
+  let best: number | null = null;
+
+  for (let t = 0; t < triCount; t++) {
+    const i0 = (index ? index[t * 3] : t * 3) * 3;
+    const i1 = (index ? index[t * 3 + 1] : t * 3 + 1) * 3;
+    const i2 = (index ? index[t * 3 + 2] : t * 3 + 2) * 3;
+    // Barycentric coords of (p, q) in the triangle projected onto the (u, v) plane.
+    const d = (pos[i1 + v] - pos[i2 + v]) * (pos[i0 + u] - pos[i2 + u]) +
+              (pos[i2 + u] - pos[i1 + u]) * (pos[i0 + v] - pos[i2 + v]);
+    if (d === 0) continue; // edge-on to the ray
+    const l0 = ((pos[i1 + v] - pos[i2 + v]) * (p - pos[i2 + u]) +
+                (pos[i2 + u] - pos[i1 + u]) * (q - pos[i2 + v])) / d;
+    const l1 = ((pos[i2 + v] - pos[i0 + v]) * (p - pos[i2 + u]) +
+                (pos[i0 + u] - pos[i2 + u]) * (q - pos[i2 + v])) / d;
+    const l2 = 1 - l0 - l1;
+    if (l0 < 0 || l1 < 0 || l2 < 0) continue;
+    const s = l0 * pos[i0 + axisIdx] + l1 * pos[i1 + axisIdx] + l2 * pos[i2 + axisIdx];
+    if (best === null || s > best) best = s;
+  }
+  return best;
+}
+
+/**
  * Verify that a lateral point (a, b) is "over" the cavity — i.e., there exists
  * at least one top-half triangle whose lateral projection contains (a, b).
  *

@@ -1,6 +1,6 @@
 import type { AppState } from '../App';
 import type { Axis, MoldBoxShape } from '../types';
-import { WALL_THICKNESS_RATIO, CLEARANCE_MM, SPRUE_DIAMETER_MM, ENABLE_OBLIQUE_PLANES } from '../mold/constants';
+import { WALL_THICKNESS_RATIO, CLEARANCE_MM, SPRUE_DIAMETER_MM, WICK_HOLE_DIAMETER_MM, ENABLE_OBLIQUE_PLANES } from '../mold/constants';
 import { MAX_CUT_ANGLE_DEGREES, hingeAxisFor } from '../mold/planeGeometry';
 import { colors, radii, spacing, fontSizes } from '../theme';
 import { PRINTER_PRESETS, getPresetById } from '../utils/printerPresets';
@@ -28,6 +28,8 @@ interface ControlPanelProps {
   /** Toggle hollow-vessel mode (caps open holes so open pots/jars don't
    *  hard-fail). Phase 1 — no core generation yet. */
   onToggleHollow: (isHollow: boolean) => void;
+  onToggleWickHolder: (wickHolder: boolean) => void;
+  onSprueAxisChange: (sprueAxis: Axis | null) => void;
   /** Toggle custom (manual) sprue placement on/off. When off the engine
    *  falls back to auto-placement (area-weighted surface centroid). */
   onSprueOverrideToggle: (enabled: boolean) => void;
@@ -91,7 +93,7 @@ const CLEARANCE_MIN_MM = 0.05;
 const CLEARANCE_MAX_MM = 1.0;
 const CLEARANCE_STEP_MM = 0.05;
 const SPRUE_DIAMETER_MIN_MM = 4;
-const SPRUE_DIAMETER_MAX_MM = 25;
+const SPRUE_DIAMETER_MAX_MM = 40;
 const SPRUE_DIAMETER_STEP_MM = 0.5;
 
 const styles = {
@@ -219,6 +221,8 @@ export default function ControlPanel({
   state, onLoadFile, onAxisChange, onOffsetChange, onCutAngleChange,
   onAddAdditionalPlane, onRemoveAdditionalPlane, onAdditionalPlaneChange,
   onToggleHollow,
+  onToggleWickHolder,
+  onSprueAxisChange,
   onSprueOverrideToggle, onSprueOverrideAChange, onSprueOverrideBChange,
   onWallThicknessChange, onClearanceChange, onSprueDiameterChange, onMoldBoxShapeChange, onResetDimensions,
   onGenerate, onAutoDetect, onExport,
@@ -310,6 +314,8 @@ export default function ControlPanel({
     state.generatedParams.sprueDiameterMm !== state.sprueDiameterMm ||
     state.generatedParams.moldBoxShape !== state.moldBoxShape ||
     state.generatedParams.isHollow !== state.isHollow ||
+    state.generatedParams.wickHolder !== state.wickHolder ||
+    state.generatedParams.sprueAxis !== (state.sprueOverride.enabled ? state.sprueAxis : null) ||
     additionalPlanesChanged
   );
 
@@ -584,6 +590,32 @@ export default function ControlPanel({
             )}
           </div>
 
+          {/* Candle wick holder — wick tube in the centre of the pour opening,
+              joined to the sprue wall by two crossed beams. */}
+          <div style={{ marginBottom: spacing.md }}>
+            <div style={styles.toggleRow}>
+              <span style={styles.label}>Candle wick holder</span>
+              <ToggleSwitch
+                active={state.wickHolder}
+                onClick={() => onToggleWickHolder(!state.wickHolder)}
+                label="Candle wick holder"
+              />
+            </div>
+            {state.wickHolder && (
+              <div style={{
+                marginTop: spacing.xs,
+                fontSize: fontSizes.xs,
+                color: colors.textDim,
+                lineHeight: 1.4,
+              }}>
+                Adds a {WICK_HOLE_DIAMETER_MM} mm wick tube in the centre of the
+                pour opening, held by two thin sloped beams. Thread the wick through
+                it and clip it above. Needs a sprue of 8 mm or more, and works
+                best when the parting axis runs along the candle's height.
+              </div>
+            )}
+          </div>
+
           {/* Sprue placement override — lets the user pin the sprue at a
               specific lateral (a, b) point in the current axis's frame. Auto
               placement (area-weighted surface centroid + cavity-snap) stays
@@ -601,6 +633,12 @@ export default function ControlPanel({
               x: ['Y', 'Z'],
             };
             const [labelA, labelB] = latLabels[state.axis];
+            // Cross-axis sprue: whichever of A/B lies along the sprue
+            // direction is ignored by the engine — grey it out.
+            const crossAxis = state.sprueAxis !== null && state.sprueAxis !== state.axis
+              ? state.sprueAxis : null;
+            const ignoredA = crossAxis !== null && labelA.toLowerCase() === crossAxis;
+            const ignoredB = crossAxis !== null && labelB.toLowerCase() === crossAxis;
             return (
               <div style={{ marginBottom: spacing.md }}>
                 <div style={styles.toggleRow}>
@@ -612,13 +650,51 @@ export default function ControlPanel({
                   />
                 </div>
                 {state.sprueOverride.enabled && (
-                  <div style={{ marginTop: spacing.sm, display: 'flex', gap: spacing.sm }}>
-                    <label style={{ flex: 1, fontSize: fontSizes.xs, color: colors.textDim }}>
+                  <div style={{ marginTop: spacing.sm }}>
+                    <label style={{ ...styles.label, marginBottom: spacing.xs, display: 'block' }}>
+                      Sprue direction
+                    </label>
+                    <div style={{ display: 'flex', gap: spacing.xs }} role="radiogroup" aria-label="Sprue direction">
+                      {([
+                        { id: null, label: 'Cut axis', title: 'Sprue runs along the cut axis (default)' },
+                        { id: 'x', label: 'X', title: 'Drill the sprue along X, on the parting plane' },
+                        { id: 'y', label: 'Y', title: 'Drill the sprue along Y, on the parting plane' },
+                        { id: 'z', label: 'Z', title: 'Drill the sprue along Z, on the parting plane' },
+                      ] as { id: Axis | null; label: string; title: string }[]).map(opt => {
+                        const active = state.sprueAxis === opt.id;
+                        return (
+                          <button
+                            key={opt.label}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            title={opt.title}
+                            onClick={() => onSprueAxisChange(opt.id)}
+                            style={styles.axisBtn(active)}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {crossAxis && (
+                      <div style={{ marginTop: spacing.xs, fontSize: fontSizes.xs, color: colors.textDim, lineHeight: 1.4 }}>
+                        The sprue lies on the parting plane (half in each mold half),
+                        so only the {ignoredA ? labelB : labelA} position is used. No vents
+                        are generated in this mode.
+                      </div>
+                    )}
+                  </div>
+                )}
+                {state.sprueOverride.enabled && (
+                  <div style={{ marginTop: spacing.sm, display: 'flex', gap: spacing.sm, opacity: 1 }}>
+                    <label style={{ flex: 1, fontSize: fontSizes.xs, color: colors.textDim, opacity: ignoredA ? 0.4 : 1 }}>
                       {labelA} (mm)
                       <input
                         type="number"
                         step={0.5}
                         value={state.sprueOverride.a}
+                        disabled={ignoredA}
                         onChange={e => onSprueOverrideAChange(parseFloat(e.target.value) || 0)}
                         style={{
                           width: '100%',
@@ -634,12 +710,13 @@ export default function ControlPanel({
                         aria-label={`Sprue lateral ${labelA} coord in millimetres`}
                       />
                     </label>
-                    <label style={{ flex: 1, fontSize: fontSizes.xs, color: colors.textDim }}>
+                    <label style={{ flex: 1, fontSize: fontSizes.xs, color: colors.textDim, opacity: ignoredB ? 0.4 : 1 }}>
                       {labelB} (mm)
                       <input
                         type="number"
                         step={0.5}
                         value={state.sprueOverride.b}
+                        disabled={ignoredB}
                         onChange={e => onSprueOverrideBChange(parseFloat(e.target.value) || 0)}
                         style={{
                           width: '100%',

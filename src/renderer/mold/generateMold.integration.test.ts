@@ -18,7 +18,7 @@
 import { describe, it, expect } from 'vitest';
 import * as THREE from 'three';
 import { generateMold } from './generateMold';
-import { getManifold, manifoldToGeometry } from './manifoldBridge';
+import { getManifold, manifoldToGeometry, geometryToManifold } from './manifoldBridge';
 import { getPlaneEquation, signedDistance, type Vec3 } from './planeGeometry';
 
 /**
@@ -270,3 +270,65 @@ function geometriesDiffer(a: Float32Array, b: Float32Array): boolean {
   }
   return false;
 }
+
+describe('generateMold — candle wick holder', () => {
+  it('adds the wick tube + beams to the top half only', async () => {
+    const { geometry, bbox } = await buildCubeGeometry(40);
+    const tris = (g: THREE.BufferGeometry) => (g.index ? g.index.count : g.attributes.position.count) / 3;
+
+    const plain = await generateMold(geometry, bbox, 'z', 0.5, {});
+    const wick = await generateMold(geometry, bbox, 'z', 0.5, { wickHolder: true });
+
+    expect(tris(wick.pieces[0])).toBeGreaterThan(tris(plain.pieces[0])); // top gained the holder
+    expect(tris(wick.pieces[1])).toBe(tris(plain.pieces[1]));            // bottom untouched
+  });
+});
+
+describe('generateMold — sprue along a different axis than the cut', () => {
+  const tris = (g: THREE.BufferGeometry) => (g.index ? g.index.count : g.attributes.position.count) / 3;
+
+  it('cuts a half-channel into BOTH halves (cut X, sprue Y)', async () => {
+    const { geometry, bbox } = await buildCubeGeometry(40);
+    const plain = await generateMold(geometry, bbox, 'x', 0.5, {});
+    // axis x → override (a, b) = (y, z); sprue along Y ignores a, uses z = 0.
+    const cross = await generateMold(geometry, bbox, 'x', 0.5, {
+      sprueOverride: { a: 0, b: 0 }, sprueAxis: 'y',
+    });
+    expect(tris(cross.pieces[0])).not.toBe(tris(plain.pieces[0]));
+    expect(tris(cross.pieces[1])).not.toBe(tris(plain.pieces[1]));
+  });
+
+  it('keeps the wick holder fused to each half in cross-axis mode', async () => {
+    const { geometry, bbox } = await buildCubeGeometry(40);
+    const wasm = await getManifold();
+    const opts = { sprueOverride: { a: 0, b: 0 }, sprueAxis: 'y' as const };
+    const noHolder = await generateMold(geometry, bbox, 'x', 0.5, opts);
+    const holder = await generateMold(geometry, bbox, 'x', 0.5, { ...opts, wickHolder: true });
+    for (const i of [0, 1]) {
+      const a = geometryToManifold(wasm, noHolder.pieces[i]);
+      const b = geometryToManifold(wasm, holder.pieces[i]);
+      expect(b.volume()).toBeGreaterThan(a.volume());
+      expect(b.decompose().length).toBe(a.decompose().length);
+    }
+  });
+
+  it('errors clearly when the sprue line misses the part', async () => {
+    const { Manifold } = await getManifold();
+    // Two cubes with a gap: the seam at x = 0 (offset 0.5) runs through the gap.
+    const parts = Manifold.cube([10, 20, 20], true).translate([-15, 0, 0])
+      .add(Manifold.cube([10, 20, 20], true).translate([15, 0, 0]));
+    const geometry = manifoldToGeometry(parts);
+    geometry.computeBoundingBox();
+    await expect(generateMold(geometry, geometry.boundingBox!, 'x', 0.5, {
+      sprueOverride: { a: 0, b: 0 }, sprueAxis: 'y',
+    })).rejects.toThrow(/does not touch the part/);
+  });
+
+  it('wick holder: top half grows, bottom untouched (same-axis sprue)', async () => {
+    const { geometry, bbox } = await buildCubeGeometry(40);
+    const plain = await generateMold(geometry, bbox, 'z', 0.5, {});
+    const wick = await generateMold(geometry, bbox, 'z', 0.5, { wickHolder: true });
+    expect(tris(wick.pieces[0])).toBeGreaterThan(tris(plain.pieces[0]));
+    expect(tris(wick.pieces[1])).toBe(tris(plain.pieces[1]));
+  });
+});

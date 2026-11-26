@@ -93,6 +93,8 @@ export interface GeneratedParams {
    * regenerate rather than silently leaving stale CSG on screen.
    */
   sprueOverride: { a: number; b: number } | null;
+  /** Sprue direction in effect at generate time (null = along the cut axis). */
+  sprueAxis: Axis | null;
   /** Additional sequential parting planes used at generate time. Snapshotted
    *  in the result so the staleness check picks up adds, removes, or
    *  individual axis/offset/cutAngle changes — same lifecycle as `cutAngle`
@@ -101,6 +103,8 @@ export interface GeneratedParams {
   /** Hollow-vessel mode in effect at generate time. Snapshotted for the
    *  staleness check — toggling it must invalidate the current mold. */
   isHollow: boolean;
+  /** Candle wick holder in effect at generate time (staleness check). */
+  wickHolder: boolean;
 }
 
 export interface AppState {
@@ -134,6 +138,9 @@ export interface AppState {
    * so they don't lose the position they dialled in.
    */
   sprueOverride: { enabled: boolean; a: number; b: number };
+  /** Direction the custom sprue is drilled along; null = same as the cut axis.
+   *  Only used while sprueOverride.enabled. */
+  sprueAxis: Axis | null;
   autoDetecting: boolean;
   moldGenerated: boolean;
   /**
@@ -155,6 +162,9 @@ export interface AppState {
   /** Hollow-vessel mode (Phase 1): caps open holes so open pots/jars stop
    *  hard-failing. Does not yet generate a core — see generateMold.isHollow. */
   isHollow: boolean;
+  /** Candle wick holder: wick tube + beams across the pour opening.
+   *  See generateMold.wickHolder. */
+  wickHolder: boolean;
   /** Params used to generate the current mold — null when no mold exists. */
   generatedParams: GeneratedParams | null;
   explodedView: boolean;
@@ -203,11 +213,13 @@ const initialState: AppState = {
   sprueDiameterMm: SPRUE_DIAMETER_MM,
   moldBoxShape: 'rect',
   sprueOverride: { enabled: false, a: 0, b: 0 },
+  sprueAxis: null,
   autoDetecting: false,
   moldGenerated: false,
   moldPieces: [],
   additionalPlanes: [],
   isHollow: false,
+  wickHolder: false,
   generatedParams: null,
   explodedView: true,
   showOriginal: true,
@@ -392,11 +404,13 @@ export default function App() {
       sprueDiameterMm: state.sprueDiameterMm,
       moldBoxShape: state.moldBoxShape,
       sprueOverride: activeSprueOverride,
+      sprueAxis: activeSprueOverride ? state.sprueAxis : null,
       // Snapshot the current additional planes — same staleness contract as
       // every other field. We deep-clone the entries so mutating the live
       // state.additionalPlanes can't retroactively change generatedParams.
       additionalPlanes: state.additionalPlanes.map(p => ({ ...p })),
       isHollow: state.isHollow,
+      wickHolder: state.wickHolder,
     };
 
     try {
@@ -412,10 +426,12 @@ export default function App() {
           moldBoxShape: params.moldBoxShape,
           cutAngle: params.cutAngle,
           sprueOverride: params.sprueOverride ?? undefined,
+          sprueAxis: params.sprueAxis ?? undefined,
           additionalPlanes: params.additionalPlanes.length > 0
             ? params.additionalPlanes
             : undefined,
           isHollow: params.isHollow,
+          wickHolder: params.wickHolder,
         },
       );
 
@@ -472,8 +488,8 @@ export default function App() {
     state.originalGeometry, state.boundingBox,
     state.axis, state.planeOffset, state.cutAngle,
     state.wallThicknessRatio, state.clearanceMm, state.sprueDiameterMm,
-    state.moldBoxShape, state.sprueOverride,
-    state.additionalPlanes, state.isHollow,
+    state.moldBoxShape, state.sprueOverride, state.sprueAxis,
+    state.additionalPlanes, state.isHollow, state.wickHolder,
     state.generating, generateMold, telemetry,
   ]);
 
@@ -671,7 +687,10 @@ export default function App() {
     if (gen === null && currentActiveOverride === null) return false;
     if (gen === null || currentActiveOverride === null) return true;
     return gen.a !== currentActiveOverride.a || gen.b !== currentActiveOverride.b;
-  })();
+  })() || (
+    state.generatedParams !== null &&
+    state.generatedParams.sprueAxis !== (currentActiveOverride ? state.sprueAxis : null)
+  );
 
   const paramsChanged = state.generatedParams !== null && (
     state.generatedParams.axis !== state.axis ||
@@ -1001,6 +1020,8 @@ export default function App() {
             additionalPlanes: prev.additionalPlanes.map((p, i) => i === index ? plane : p),
           }))}
           onToggleHollow={(isHollow: boolean) => setState(prev => ({ ...prev, isHollow }))}
+          onSprueAxisChange={(sprueAxis: Axis | null) => setState(prev => ({ ...prev, sprueAxis }))}
+          onToggleWickHolder={(wickHolder: boolean) => setState(prev => ({ ...prev, wickHolder }))}
           onSprueOverrideToggle={(enabled: boolean) => setState(prev => ({
             ...prev,
             sprueOverride: { ...prev.sprueOverride, enabled },

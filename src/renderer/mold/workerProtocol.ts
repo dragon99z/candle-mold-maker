@@ -86,6 +86,10 @@ export type WorkerRequest = {
      * (legacy solid-part behavior). See GenerateMoldOptions.isHollow.
      */
     isHollow?: boolean;
+    /** Candle wick holder in the pour opening. See GenerateMoldOptions.wickHolder. */
+    wickHolder?: boolean;
+    /** Sprue direction when different from the parting axis. See GenerateMoldOptions.sprueAxis. */
+    sprueAxis?: 'x' | 'y' | 'z';
   };
 };
 

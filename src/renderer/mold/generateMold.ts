@@ -10,6 +10,11 @@ import {
   VENT_RADIUS_RATIO,
   VENT_TAPER_RATIO,
   ENABLE_OBLIQUE_PLANES,
+  WICK_HOLE_DIAMETER_MM,
+  WICK_HUB_WALL_MM,
+  WICK_BEAM_WIDTH_MM,
+  WICK_BEAM_RIDGE_MM,
+  WICK_HUB_TOP_WALL_MM,
 } from './constants';
 import { clampCutAngle, getPlaneEquation } from './planeGeometry';
 import {
@@ -24,6 +29,7 @@ import {
   getRegistrationPinPositionsForEnvelope,
   getRotationForAxis,
   computeChannelPositionsForEnvelope,
+  topHitAlongAxis,
 } from './channelPlacement';
 import { computeMoldEnvelope, createMoldBoxManifold } from './moldBox';
 
@@ -97,6 +103,73 @@ export interface GenerateMoldOptions {
    * of holes closed is reported back via the repair log.
    */
   isHollow?: boolean;
+  /**
+   * Candle wick holder. Adds a small wick tube in the centre of the pour
+   * opening, held to the sprue wall by two crossed rectangular beams. Thread
+   * the wick through the tube and clip it above. Only centres on the candle
+   * when the parting axis runs along the candle's height. Needs a sprue of
+   * about 8 mm diameter or more (smaller → holder is skipped). Defaults to false.
+   */
+  wickHolder?: boolean;
+  /**
+   * Direction the sprue is drilled along, when different from the parting
+   * axis (e.g. cut through the X plane, sprue along Y). Only used together
+   * with `sprueOverride`; ignored (legacy behaviour) when omitted or equal to
+   * the parting axis. The sprue then lies ON the parting plane, so each half
+   * gets a half-channel, at the free lateral coordinate taken from
+   * `sprueOverride` (the override coordinate that lies along the sprue axis
+   * is ignored). It starts at the part's surface along that line and runs
+   * out to the mold's +axis face. Vents are not generated in this mode, and
+   * the sprue ignores cut-angle tilt (it sits on the untilted seam position).
+   */
+  sprueAxis?: Axis;
+}
+
+/**
+ * Candle wick holder: a small tube centred in the pour opening, flush with the
+ * top face, joined to the sprue wall by two crossed roof-shaped beams. The
+ * tube tapers and the beams peak in a narrow ridge so poured wax runs off
+ * instead of pooling. Built in the sprue's own frame (axis = +Z, top = +Z),
+ * then rotated/translated like the sprue. Returns null if the opening is too
+ * small to hold it (needs roughly an 8 mm sprue).
+ */
+function buildWickHolder(
+  Manifold: any,
+  o: {
+    topRadius: number;
+    sprueHeight: number;
+    wallThickness: number;
+    /** Sprue gate position (start of the sprue along its axis). */
+    spruePos: [number, number, number];
+    axisIdx: number;
+    rotation: [number, number, number];
+  },
+): any | null {
+  const wickRadius = WICK_HOLE_DIAMETER_MM / 2;
+  const hubRadius = wickRadius + WICK_HUB_WALL_MM;
+  if (o.topRadius < hubRadius + 1.5) return null;
+
+  const h = Math.min(3, o.sprueHeight * 0.5);
+  // Beams reach past the sprue wall so they fuse into solid mold material.
+  const len = 2 * (o.topRadius + Math.min(2, o.wallThickness * 0.25));
+  const w = WICK_BEAM_WIDTH_MM / 2;
+  const r = WICK_BEAM_RIDGE_MM / 2;
+  const l = len / 2;
+  const z = h / 2;
+
+  const hub = Manifold.cylinder(h, hubRadius, wickRadius + WICK_HUB_TOP_WALL_MM, 24, true);
+  // Roof-shaped beam: wide flat bottom, narrow flat ridge on top.
+  const beamA = Manifold.hull([
+    [-l, -w, -z], [l, -w, -z], [-l, w, -z], [l, w, -z],
+    [-l, -r, z], [l, -r, z], [-l, r, z], [l, r, z],
+  ]);
+  const beamB = beamA.rotate([0, 0, 90]);
+  const bore = Manifold.cylinder(h + 2, wickRadius, wickRadius, 16, true);
+  const holder = hub.add(beamA).add(beamB).subtract(bore);
+
+  const pos: [number, number, number] = [...o.spruePos];
+  pos[o.axisIdx] = o.spruePos[o.axisIdx] + o.sprueHeight - h / 2;
+  return holder.rotate(o.rotation).translate(pos);
 }
 
 /**
@@ -361,7 +434,10 @@ export async function generateMold(
   const sprueMargin = sprueTopRadius + wallThickness * 0.5;
   const ventMargin = ventRadius + wallThickness * 0.3;
 
-  const channels = computeChannelPositionsForEnvelope(
+  const crossSprue = !!options.sprueOverride && !!options.sprueAxis && options.sprueAxis !== axis;
+
+  // Cross-axis mode skips the legacy channel computation (and its vents).
+  const channels = crossSprue ? undefined : computeChannelPositionsForEnvelope(
     envelope, boundingBox, splitPos, geometry,
     { sprueMargin, ventMargin },
     cutAngle,
@@ -377,9 +453,9 @@ export async function generateMold(
   // plane" hint via the EmptyManifoldError surfaced from manifoldToGeometry
   // if the split is even more extreme than that.
   const MIN_CHANNEL_HEIGHT = wallThickness * 0.25;
-  const channelsViable = channels.sprueHeight >= MIN_CHANNEL_HEIGHT;
+  const channelsViable = !!channels && channels.sprueHeight >= MIN_CHANNEL_HEIGHT;
 
-  if (channelsViable) {
+  if (channels && channelsViable) {
     // Sprue: tapered cylinder — wider at pour end, narrower at cavity
     const sprue = Manifold.cylinder(
       channels.sprueHeight,
@@ -400,6 +476,82 @@ export async function generateMold(
       ).rotate(channels.rotation).translate(ventPos);
 
       topResult = topResult.subtract(vent);
+    }
+
+    if (options.wickHolder) {
+      const holder = buildWickHolder(Manifold, {
+        topRadius: sprueTopRadius,
+        sprueHeight: channels.sprueHeight,
+        wallThickness,
+        spruePos: channels.spruePos,
+        axisIdx,
+        rotation: channels.rotation,
+      });
+      // Added AFTER the sprue is subtracted so it isn't cut away.
+      if (holder) topResult = topResult.add(holder);
+    }
+  }
+
+  // ── Sprue along a different axis than the cut (on the parting plane) ──
+  if (crossSprue) {
+    const sprueAxis = options.sprueAxis!;
+    const sIdx = sprueAxis === 'x' ? 0 : sprueAxis === 'y' ? 1 : 2;
+    const lA = (axisIdx + 1) % 3;
+    const lB = (axisIdx + 2) % 3;
+    // Of the override's two lateral coords, the one along the sprue axis is
+    // meaningless here; the other is the free coordinate.
+    const fIdx = lA === sIdx ? lB : lA;
+    const fRaw = lA === fIdx ? options.sprueOverride!.a : options.sprueOverride!.b;
+    const fLo = envelope.moldMin.getComponent(fIdx) + sprueMargin;
+    const fHi = envelope.moldMin.getComponent(fIdx) + envelope.moldSize.getComponent(fIdx) - sprueMargin;
+    const fVal = Math.min(Math.max(fRaw, fLo), Math.max(fLo, fHi));
+
+    const lineCoord: [number, number, number] = [0, 0, 0];
+    lineCoord[axisIdx] = splitPos;
+    lineCoord[fIdx] = fVal;
+    const hit = topHitAlongAxis(
+      cleanGeometry, sIdx, lineCoord[(sIdx + 1) % 3], lineCoord[(sIdx + 2) % 3],
+    );
+    if (hit === null) {
+      throw new Error(
+        `The sprue line along ${sprueAxis.toUpperCase()} does not touch the part at the ` +
+        `custom position. Move the sprue position over the model, or change the cut position.`,
+      );
+    }
+
+    const outerFace = envelope.moldMin.getComponent(sIdx) + envelope.moldSize.getComponent(sIdx);
+    // Start a little inside the surface so the channel opens into the cavity.
+    const start = Math.max(hit - sprueGateRadius, envelope.moldMin.getComponent(sIdx));
+    const height = outerFace - start;
+    const rotation = getRotationForAxis(sprueAxis);
+    const pos: [number, number, number] = [0, 0, 0];
+    pos[axisIdx] = splitPos;
+    pos[fIdx] = fVal;
+    pos[sIdx] = start;
+
+    const sprue = Manifold.cylinder(height, sprueGateRadius, sprueTopRadius, 24)
+      .rotate(rotation).translate(pos);
+    topResult = topResult.subtract(sprue);
+    bottomResult = bottomResult.subtract(sprue);
+
+    if (options.wickHolder) {
+      const holder = buildWickHolder(Manifold, {
+        topRadius: sprueTopRadius,
+        sprueHeight: height,
+        wallThickness,
+        spruePos: pos,
+        axisIdx: sIdx,
+        rotation,
+      });
+      if (holder) {
+        // The seam runs through the holder; each half keeps its own side.
+        const [above, below] = holder.splitByPlane(
+          plane.normal as [number, number, number],
+          plane.originOffset,
+        );
+        topResult = topResult.add(above);
+        bottomResult = bottomResult.add(below);
+      }
     }
   }
 

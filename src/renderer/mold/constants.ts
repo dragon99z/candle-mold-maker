@@ -25,8 +25,24 @@ export const CLEARANCE_MM = 0.15;
 
 /** Default sprue diameter (top / pour end), in mm. Same rationale as
  *  CLEARANCE_MM — absolute mm matches how casters think. The sprue tapers
- *  narrower toward the cavity via SPRUE_TOP_MULTIPLIER (top is 2× gate). */
-export const SPRUE_DIAMETER_MM = 10;
+ *  narrower toward the cavity via SPRUE_TOP_MULTIPLIER (top is 2× gate).
+ *  16 mm (was 10) because this fork targets candle wax: wax shrinks as it
+ *  cools, so the sprue doubles as the reservoir you top off, and a wick has
+ *  to pass through it. */
+export const SPRUE_DIAMETER_MM = 16;
+
+/** Wick tube bore, in mm. Fits typical flat/cored candle wicks. */
+export const WICK_HOLE_DIAMETER_MM = 2.5;
+/** Wall thickness of the wick tube around its bore, in mm. */
+export const WICK_HUB_WALL_MM = 1.25;
+/** Width of the beams joining the wick tube to the sprue wall, in mm. */
+export const WICK_BEAM_WIDTH_MM = 1.5;
+/** Width of the flat on top of each (roof-shaped) beam, in mm. Not a knife
+ *  edge, so it still prints. */
+export const WICK_BEAM_RIDGE_MM = 0.4;
+/** Extra radius at the top of the wick tube beyond the bore, in mm. The tube
+ *  tapers from full wall thickness at the bottom to this at the top. */
+export const WICK_HUB_TOP_WALL_MM = 0.6;
 
 /** Registration pin radius as a fraction of wall thickness. */
 export const PIN_RADIUS_RATIO = 0.3;

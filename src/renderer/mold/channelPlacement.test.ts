@@ -6,8 +6,7 @@ import {
   computeChannelPositions,
   computeChannelPositionsForEnvelope,
   clampToMoldInterior,
-  fallbackVentSeeds,
-} from './channelPlacement';
+  fallbackVentSeeds, topHitAlongAxis } from './channelPlacement';
 import { computeMoldEnvelope } from './moldBox';
 
 function bbox(min: [number, number, number], max: [number, number, number]): THREE.Box3 {
@@ -752,5 +751,19 @@ describe('computeChannelPositionsForEnvelope', () => {
     expect(shaped.sprueHeight).toBe(legacy.sprueHeight);
     expect(shaped.rotation).toEqual(legacy.rotation);
     expect(shaped.ventPositions).toEqual(legacy.ventPositions);
+  });
+});
+
+
+describe('topHitAlongAxis', () => {
+  const cube = new THREE.BoxGeometry(10, 10, 10).toNonIndexed(); // centred, ±5
+
+  it('returns the highest surface crossing along the axis', () => {
+    expect(topHitAlongAxis(cube, 1, 0, 0)).toBeCloseTo(5); // along Y, through (z=0, x=0)
+    expect(topHitAlongAxis(cube, 2, 2, -3)).toBeCloseTo(5); // along Z
+  });
+
+  it('returns null when the line misses the part', () => {
+    expect(topHitAlongAxis(cube, 1, 8, 0)).toBeNull();
   });
 });

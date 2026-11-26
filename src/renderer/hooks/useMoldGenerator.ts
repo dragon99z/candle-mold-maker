@@ -124,6 +124,10 @@ export function useMoldGenerator() {
         /** Hollow-vessel mode — caps open boundary loops before CSG so open
          *  pots/jars don't hard-fail. See generateMold's isHollow. */
         isHollow?: boolean;
+        /** Candle wick holder in the pour opening. See generateMold's wickHolder. */
+        wickHolder?: boolean;
+        /** Sprue direction when different from the parting axis. See generateMold's sprueAxis. */
+        sprueAxis?: Axis;
       } = {},
     ): Promise<{
       /** Mold pieces in stable order: [0]=top of primary, [1]=bottom of
@@ -168,6 +172,8 @@ export function useMoldGenerator() {
           sprueOverride: options.sprueOverride,
           additionalPlanes: options.additionalPlanes,
           isHollow: options.isHollow,
+          wickHolder: options.wickHolder,
+          sprueAxis: options.sprueAxis,
         },
       };
 

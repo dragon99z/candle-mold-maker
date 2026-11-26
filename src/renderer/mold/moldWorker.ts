@@ -68,6 +68,8 @@ ctx.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
         sprueOverride: req.payload.sprueOverride,
         additionalPlanes: req.payload.additionalPlanes,
         isHollow: req.payload.isHollow,
+        wickHolder: req.payload.wickHolder,
+        sprueAxis: req.payload.sprueAxis,
       },
     );
 
