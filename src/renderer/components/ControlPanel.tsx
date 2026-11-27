@@ -1,6 +1,6 @@
 import type { AppState } from '../App';
 import type { Axis, MoldBoxShape } from '../types';
-import { WALL_THICKNESS_RATIO, CLEARANCE_MM, SPRUE_DIAMETER_MM, WICK_HOLE_DIAMETER_MM, ENABLE_OBLIQUE_PLANES } from '../mold/constants';
+import { WALL_THICKNESS_RATIO, CLEARANCE_MM, SPRUE_DIAMETER_MM, VENT_DIAMETER_MM, VENT_DEPTH_MM, WICK_HOLE_DIAMETER_MM, ENABLE_OBLIQUE_PLANES } from '../mold/constants';
 import { MAX_CUT_ANGLE_DEGREES, hingeAxisFor } from '../mold/planeGeometry';
 import { colors, radii, spacing, fontSizes } from '../theme';
 import { PRINTER_PRESETS, getPresetById } from '../utils/printerPresets';
@@ -30,6 +30,9 @@ interface ControlPanelProps {
   onToggleHollow: (isHollow: boolean) => void;
   onToggleWickHolder: (wickHolder: boolean) => void;
   onSprueAxisChange: (sprueAxis: Axis | null) => void;
+  onToggleVents: (vents: boolean) => void;
+  onVentDiameterChange: (ventDiameterMm: number) => void;
+  onVentDepthChange: (ventDepthMm: number) => void;
   /** Toggle custom (manual) sprue placement on/off. When off the engine
    *  falls back to auto-placement (area-weighted surface centroid). */
   onSprueOverrideToggle: (enabled: boolean) => void;
@@ -94,6 +97,12 @@ const CLEARANCE_MAX_MM = 1.0;
 const CLEARANCE_STEP_MM = 0.05;
 const SPRUE_DIAMETER_MIN_MM = 4;
 const SPRUE_DIAMETER_MAX_MM = 40;
+const VENT_DIAMETER_MIN_MM = 0.3;
+const VENT_DIAMETER_MAX_MM = 3;
+const VENT_DIAMETER_STEP_MM = 0.1;
+const VENT_DEPTH_MIN_MM = 0.2;
+const VENT_DEPTH_MAX_MM = 5;
+const VENT_DEPTH_STEP_MM = 0.1;
 const SPRUE_DIAMETER_STEP_MM = 0.5;
 
 const styles = {
@@ -223,6 +232,9 @@ export default function ControlPanel({
   onToggleHollow,
   onToggleWickHolder,
   onSprueAxisChange,
+  onToggleVents,
+  onVentDiameterChange,
+  onVentDepthChange,
   onSprueOverrideToggle, onSprueOverrideAChange, onSprueOverrideBChange,
   onWallThicknessChange, onClearanceChange, onSprueDiameterChange, onMoldBoxShapeChange, onResetDimensions,
   onGenerate, onAutoDetect, onExport,
@@ -284,6 +296,8 @@ export default function ControlPanel({
     state.wallThicknessRatio === WALL_THICKNESS_RATIO &&
     state.clearanceMm === CLEARANCE_MM &&
     state.sprueDiameterMm === SPRUE_DIAMETER_MM &&
+    state.ventDiameterMm === VENT_DIAMETER_MM &&
+    state.ventDepthMm === VENT_DEPTH_MM &&
     state.moldBoxShape === 'rect';
 
   // Compare current params against the params used for the last successful
@@ -315,6 +329,8 @@ export default function ControlPanel({
     state.generatedParams.moldBoxShape !== state.moldBoxShape ||
     state.generatedParams.isHollow !== state.isHollow ||
     state.generatedParams.wickHolder !== state.wickHolder ||
+    state.generatedParams.ventDiameterMm !== (state.vents ? state.ventDiameterMm : 0) ||
+    state.generatedParams.ventDepthMm !== (state.vents ? state.ventDepthMm : 0) ||
     state.generatedParams.sprueAxis !== (state.sprueOverride.enabled ? state.sprueAxis : null) ||
     additionalPlanesChanged
   );
@@ -680,8 +696,8 @@ export default function ControlPanel({
                     {crossAxis && (
                       <div style={{ marginTop: spacing.xs, fontSize: fontSizes.xs, color: colors.textDim, lineHeight: 1.4 }}>
                         The sprue lies on the parting plane (half in each mold half),
-                        so only the {ignoredA ? labelB : labelA} position is used. No vents
-                        are generated in this mode.
+                        so only the {ignoredA ? labelB : labelA} position is used. With a tilted
+                        cut the sprue is angled to follow the cut.
                       </div>
                     )}
                   </div>
@@ -895,6 +911,65 @@ export default function ControlPanel({
               aria-label="Sprue pour-opening diameter in millimetres"
               aria-valuetext={`${state.sprueDiameterMm.toFixed(1)} millimetres`}
             />
+          </div>
+
+          {/* Vents — off by default. Poured wax also runs up an open vent and
+              sets as a stub on the casting; the pour sprue vents the air. */}
+          <div style={{ marginTop: spacing.md }}>
+            <div style={styles.toggleRow}>
+              <span style={styles.label}>Vents</span>
+              <ToggleSwitch
+                active={state.vents}
+                onClick={() => onToggleVents(!state.vents)}
+                label="Vents"
+              />
+            </div>
+            <div style={{
+              marginTop: spacing.xs,
+              fontSize: fontSizes.xs,
+              color: colors.textDim,
+              lineHeight: 1.4,
+            }}>
+              {state.vents
+                ? "Hairline vents at the cavity's high points. Wax can still creep into them and leave thin stubs to trim off; make them as thin as your printer allows."
+                : 'Off: poured wax fills open vents and leaves stubs on the casting. The pour sprue lets the air out instead; tilt the mold while filling.'}
+            </div>
+            {state.vents && (
+              <div style={{ marginTop: spacing.sm }}>
+                <label style={{ ...styles.label, marginBottom: spacing.xs, display: 'block' }}>
+                  Vent diameter: {state.ventDiameterMm.toFixed(1)} mm
+                </label>
+                <input
+                  type="range"
+                  min={VENT_DIAMETER_MIN_MM}
+                  max={VENT_DIAMETER_MAX_MM}
+                  step={VENT_DIAMETER_STEP_MM}
+                  value={state.ventDiameterMm}
+                  onChange={e => onVentDiameterChange(parseFloat(e.target.value))}
+                  style={styles.slider}
+                  aria-label="Vent diameter in millimetres"
+                  aria-valuetext={`${state.ventDiameterMm.toFixed(1)} millimetres`}
+                />
+                <label style={{ ...styles.label, margin: `${spacing.sm}px 0 ${spacing.xs}px`, display: 'block' }}>
+                  Vent depth: {state.ventDepthMm.toFixed(1)} mm
+                </label>
+                <input
+                  type="range"
+                  min={VENT_DEPTH_MIN_MM}
+                  max={VENT_DEPTH_MAX_MM}
+                  step={VENT_DEPTH_STEP_MM}
+                  value={state.ventDepthMm}
+                  onChange={e => onVentDepthChange(parseFloat(e.target.value))}
+                  style={styles.slider}
+                  aria-label="Vent depth into the cavity in millimetres"
+                  aria-valuetext={`${state.ventDepthMm.toFixed(1)} millimetres`}
+                />
+                <div style={{ marginTop: spacing.xs, fontSize: fontSizes.xs, color: colors.textDim, lineHeight: 1.4 }}>
+                  How far each vent reaches down into the cavity from the part's
+                  surface. Shallow keeps the stubs shortest; deeper opens more surely.
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

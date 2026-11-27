@@ -324,6 +324,80 @@ describe('generateMold — sprue along a different axis than the cut', () => {
     })).rejects.toThrow(/does not touch the part/);
   });
 
+  it('works with a tilted cut for every sprue direction, with and without the holder', async () => {
+    const { geometry, bbox } = await buildCubeGeometry(40);
+    const wasm = await getManifold();
+    for (const [axis, sprueAxis] of [['x', 'y'], ['x', 'z'], ['y', 'x'], ['y', 'z'], ['z', 'x'], ['z', 'y']] as const) {
+      for (const wickHolder of [false, true]) {
+        const r = await generateMold(geometry, bbox, axis, 0.5, {
+          cutAngle: 20, wickHolder, sprueOverride: { a: 0, b: 0 }, sprueAxis,
+        });
+        expect(r.pieces).toHaveLength(2);
+        for (const piece of r.pieces) {
+          const m = geometryToManifold(wasm, piece);
+          expect(m.volume()).toBeGreaterThan(0);
+          expect(m.decompose().length).toBe(1);   // holder fused, nothing floating
+        }
+      }
+    }
+  });
+
+  it('tilted cut: the sprue lies in the seam and the holder stays inside the shell', async () => {
+    const { Manifold } = await getManifold();
+    const wasm = await getManifold();
+    // Candle-like pillar, cylindrical shell, steep tilt: the in-plane sprue
+    // drifts sideways, so the holder may have no room — it must be skipped,
+    // never left floating outside the mold.
+    const geometry = manifoldToGeometry(Manifold.cylinder(60, 15, 15, 48, true));
+    geometry.computeBoundingBox();
+    for (const [axis, sprueAxis] of [['x', 'z'], ['y', 'x']] as const) {
+      const r = await generateMold(geometry, geometry.boundingBox!, axis, 0.5, {
+        cutAngle: 30, wickHolder: true, moldBoxShape: 'cylinder',
+        sprueOverride: { a: 0, b: 0 }, sprueAxis,
+      });
+      for (const piece of r.pieces) {
+        expect(geometryToManifold(wasm, piece).decompose().length).toBe(1);
+      }
+    }
+  });
+
+  it('ventDiameterMm: 0 = no vents, small = hairline, undefined = legacy funnels', async () => {
+    const { geometry, bbox } = await buildCubeGeometry(40);
+    const wasm = await getManifold();
+    const total = async (axis: 'z' | 'x', extra: object) => {
+      const r = await generateMold(geometry, bbox, axis, 0.5, extra);
+      return r.pieces.reduce((sum, p) => sum + geometryToManifold(wasm, p).volume(), 0);
+    };
+    for (const [axis, extra] of [
+      ['z', {}],
+      ['x', { sprueOverride: { a: 0, b: 0 }, sprueAxis: 'y' as const }],   // cross-axis path
+    ] as const) {
+      const none = await total(axis, { ...extra, ventDiameterMm: 0 });
+      const hair = await total(axis, { ...extra, ventDiameterMm: 0.6 });
+      const legacy = await total(axis, { ...extra });
+      expect(hair).toBeLessThan(none);     // hairline vents still remove a little material
+      expect(legacy).toBeLessThan(hair);   // legacy funnel vents remove much more
+    }
+  });
+
+  it('ventDepthMm seats vents on the cavity instead of cutting ribs down the part', async () => {
+    const { Manifold } = await getManifold();
+    const wasm = await getManifold();
+    // Pillar: the vent seeds sit on its rim, so a plane-to-face vent carves a
+    // groove down the side of the part (a rib on the casting).
+    const geometry = manifoldToGeometry(Manifold.cylinder(30, 15, 15, 48, true));
+    geometry.computeBoundingBox();
+    const total = async (extra: object) => {
+      const r = await generateMold(geometry, geometry.boundingBox!, 'z', 0.5, { ventDiameterMm: 3, ...extra });
+      return r.pieces.reduce((sum, p) => sum + geometryToManifold(wasm, p).volume(), 0);
+    };
+    const ribbed = await total({});                    // legacy: from the plane
+    const seated = await total({ ventDepthMm: 1 });    // seated on the cavity
+    expect(seated).toBeGreaterThan(ribbed + 10);       // far less material carved away
+    // Deeper reach never carves less than shallow.
+    expect(await total({ ventDepthMm: 5 })).toBeLessThanOrEqual(seated + 1e-6);
+  });
+
   it('wick holder: top half grows, bottom untouched (same-axis sprue)', async () => {
     const { geometry, bbox } = await buildCubeGeometry(40);
     const plain = await generateMold(geometry, bbox, 'z', 0.5, {});

@@ -114,41 +114,47 @@ function pointInTriangle2D(
 }
 
 /**
- * Highest coordinate along `axisIdx` where the line parallel to that axis
- * through (p, q) crosses the part's surface, or null if it misses the part.
- * (p, q) are coordinates on axes (axisIdx+1)%3 and (axisIdx+2)%3. Used to
- * start a sprue that runs along a different axis than the parting axis.
+ * Largest parameter t at which the infinite line origin + t·dir crosses the
+ * part's surface (Möller–Trumbore against every triangle), or null if the
+ * line misses the part. With dir pointing "up", that is the topmost surface
+ * crossing — where a sprue running along dir has to open into the cavity.
  * O(triangles).
  */
-export function topHitAlongAxis(
+export function topHitAlongRay(
   geometry: THREE.BufferGeometry,
-  axisIdx: number,
-  p: number,
-  q: number,
+  origin: [number, number, number],
+  dir: [number, number, number],
 ): number | null {
   const pos = geometry.attributes.position.array;
   const index = geometry.index?.array;
   const triCount = index ? index.length / 3 : pos.length / 9;
-  const u = (axisIdx + 1) % 3;
-  const v = (axisIdx + 2) % 3;
+  const EPS = 1e-9;
   let best: number | null = null;
 
   for (let t = 0; t < triCount; t++) {
     const i0 = (index ? index[t * 3] : t * 3) * 3;
     const i1 = (index ? index[t * 3 + 1] : t * 3 + 1) * 3;
     const i2 = (index ? index[t * 3 + 2] : t * 3 + 2) * 3;
-    // Barycentric coords of (p, q) in the triangle projected onto the (u, v) plane.
-    const d = (pos[i1 + v] - pos[i2 + v]) * (pos[i0 + u] - pos[i2 + u]) +
-              (pos[i2 + u] - pos[i1 + u]) * (pos[i0 + v] - pos[i2 + v]);
-    if (d === 0) continue; // edge-on to the ray
-    const l0 = ((pos[i1 + v] - pos[i2 + v]) * (p - pos[i2 + u]) +
-                (pos[i2 + u] - pos[i1 + u]) * (q - pos[i2 + v])) / d;
-    const l1 = ((pos[i2 + v] - pos[i0 + v]) * (p - pos[i2 + u]) +
-                (pos[i0 + u] - pos[i2 + u]) * (q - pos[i2 + v])) / d;
-    const l2 = 1 - l0 - l1;
-    if (l0 < 0 || l1 < 0 || l2 < 0) continue;
-    const s = l0 * pos[i0 + axisIdx] + l1 * pos[i1 + axisIdx] + l2 * pos[i2 + axisIdx];
-    if (best === null || s > best) best = s;
+    const e1x = pos[i1] - pos[i0], e1y = pos[i1 + 1] - pos[i0 + 1], e1z = pos[i1 + 2] - pos[i0 + 2];
+    const e2x = pos[i2] - pos[i0], e2y = pos[i2 + 1] - pos[i0 + 1], e2z = pos[i2 + 2] - pos[i0 + 2];
+    // h = dir × e2
+    const hx = dir[1] * e2z - dir[2] * e2y;
+    const hy = dir[2] * e2x - dir[0] * e2z;
+    const hz = dir[0] * e2y - dir[1] * e2x;
+    const det = e1x * hx + e1y * hy + e1z * hz;
+    if (Math.abs(det) < EPS) continue; // parallel to the triangle
+    const inv = 1 / det;
+    const sx = origin[0] - pos[i0], sy = origin[1] - pos[i0 + 1], sz = origin[2] - pos[i0 + 2];
+    const u = (sx * hx + sy * hy + sz * hz) * inv;
+    if (u < 0 || u > 1) continue;
+    // qv = s × e1
+    const qx = sy * e1z - sz * e1y;
+    const qy = sz * e1x - sx * e1z;
+    const qz = sx * e1y - sy * e1x;
+    const v = (dir[0] * qx + dir[1] * qy + dir[2] * qz) * inv;
+    if (v < 0 || u + v > 1) continue;
+    const tHit = (e2x * qx + e2y * qy + e2z * qz) * inv;
+    if (best === null || tHit > best) best = tHit;
   }
   return best;
 }
@@ -428,6 +434,21 @@ export function getRegistrationPinPositionsForEnvelope(
  *      reproducing the Mr Coaster Y=58 rounded screenshot.)
  *   axis='z' identity:                                Pre-rot z∈(0,h) → +Z. ✓
  */
+/**
+ * Euler angles (degrees, Manifold's X→Y→Z order) that rotate +Z onto `dir`
+ * (a unit vector). For an off-axis sprue lying in a tilted parting plane;
+ * axis-aligned directions should keep using getRotationForAxis (exact).
+ */
+export function rotationForDirection(dir: [number, number, number]): [number, number, number] {
+  const q = new THREE.Quaternion().setFromUnitVectors(
+    new THREE.Vector3(0, 0, 1), new THREE.Vector3(dir[0], dir[1], dir[2]),
+  );
+  // Manifold applies X, then Y, then Z (R = Rz·Ry·Rx) — three.js calls that order 'ZYX'.
+  const e = new THREE.Euler().setFromQuaternion(q, 'ZYX');
+  const k = 180 / Math.PI;
+  return [e.x * k, e.y * k, e.z * k];
+}
+
 export function getRotationForAxis(axis: Axis): [number, number, number] {
   switch (axis) {
     case 'x': return [0, 90, 0];

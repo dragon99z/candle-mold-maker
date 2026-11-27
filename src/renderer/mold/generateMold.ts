@@ -29,7 +29,9 @@ import {
   getRegistrationPinPositionsForEnvelope,
   getRotationForAxis,
   computeChannelPositionsForEnvelope,
-  topHitAlongAxis,
+  topHitAlongRay,
+  rotationForDirection,
+  clampToMoldInterior,
 } from './channelPlacement';
 import { computeMoldEnvelope, createMoldBoxManifold } from './moldBox';
 
@@ -119,29 +121,125 @@ export interface GenerateMoldOptions {
    * gets a half-channel, at the free lateral coordinate taken from
    * `sprueOverride` (the override coordinate that lies along the sprue axis
    * is ignored). It starts at the part's surface along that line and runs
-   * out to the mold's +axis face. Vents are not generated in this mode, and
-   * the sprue ignores cut-angle tilt (it sits on the untilted seam position).
+   * out to the mold's +axis face. With a tilted cut the sprue is angled to
+   * lie in the tilted seam. Vents are placed along the sprue direction at
+   * the cavity's high points, as in the normal mode.
    */
   sprueAxis?: Axis;
+  /**
+   * Vent diameter in mm. Open vents fill with wax and leave stubs on the
+   * casting, so callers pouring liquid can turn them off or make them hairline.
+   * undefined → legacy ratio-based funnel vents (unchanged default);
+   * 0 → no vents; > 0 → straight vents of exactly this diameter.
+   */
+  ventDiameterMm?: number;
+  /**
+   * Vent depth in mm: how far each vent reaches down into the cavity, below
+   * the part's surface at that spot. When set, vents are seated on the cavity
+   * (nudged over the part, started just under its surface) instead of running
+   * from the parting plane, which cut ribs down the outside of the part.
+   * Shallow = shorter stubs; deep = surer opening. Undefined = legacy
+   * full-height vents from the parting plane.
+   */
+  ventDepthMm?: number;
 }
 
 /**
- * Candle wick holder: a small tube centred in the pour opening, flush with the
+ * Candle wick holder: a small tube centred in the pour opening, just below the
  * top face, joined to the sprue wall by two crossed roof-shaped beams. The
  * tube tapers and the beams peak in a narrow ridge so poured wax runs off
  * instead of pooling. Built in the sprue's own frame (axis = +Z, top = +Z),
  * then rotated/translated like the sprue. Returns null if the opening is too
  * small to hold it (needs roughly an 8 mm sprue).
  */
+/**
+ * Drop crumbs. Channels that run along the parting plane (cross-axis sprue and
+ * vents, which straddle the seam) can leave degenerate slivers or specks —
+ * zero or near-zero volume — that would show up as stray "components" in an
+ * exported piece. Anything under 0.01 % of the main body goes.
+ */
+function dropSlivers(Manifold: any, m: any): any {
+  const parts = m.decompose();
+  if (parts.length <= 1) return m;
+  const vols = parts.map((p: any) => p.volume());
+  const threshold = Math.max(1e-3, Math.max(...vols) * 1e-4);
+  const keep = parts.filter((_: any, i: number) => vols[i] > threshold);
+  return keep.length === parts.length ? m : Manifold.compose(keep);
+}
+
+/**
+ * Clip the wick holder to the mold's real outer shell, so curved shells
+ * (cylinder / rounded) can't have beam tips poking out. If most of the holder
+ * falls outside the shell — e.g. a steeply tilted sprue leaves the mold
+ * sideways before reaching the face — there is nowhere to put it: null.
+ */
+function clipHolderToShell(holder: any, shell: any): any | null {
+  const clipped = holder.intersect(shell);
+  return clipped.volume() >= 0.85 * holder.volume() ? clipped : null;
+}
+
+/**
+ * Seat a vent on the cavity instead of on the parting plane. Vents are picked
+ * at the part's silhouette extremities and, started from the plane, would cut
+ * a long groove down the OUTSIDE of the part — a rib on the casting. So:
+ *   1. nudge the vent a little inward (towards `towards`, the sprue/centroid)
+ *      so it sits over the part rather than on its rim;
+ *   2. find where the part's surface is along the vent direction;
+ *   3. start the vent `depth` mm below that surface (just enough to open into
+ *      the cavity) and run it out to the outer face.
+ * Returns null when no part lies under the vent (it would vent nothing).
+ */
+function seatVent(
+  geometry: THREE.BufferGeometry,
+  ventPos: [number, number, number],
+  dirIdx: number,
+  towards: [number, number, number],
+  radius: number,
+  depth: number,
+  faceValue: number,
+): { pos: [number, number, number]; length: number } | null {
+  const pos: [number, number, number] = [...ventPos];
+  const lateral = [0, 1, 2].filter(i => i !== dirIdx);
+  const dist = Math.hypot(...lateral.map(i => towards[i] - pos[i]));
+  if (dist > 1e-9) {
+    const k = Math.min(dist, radius + 0.3) / dist;
+    for (const i of lateral) pos[i] += (towards[i] - pos[i]) * k;
+  }
+  const dir: [number, number, number] = [0, 0, 0];
+  dir[dirIdx] = 1;
+  const t = topHitAlongRay(geometry, pos, dir);
+  if (t === null) return null;
+  pos[dirIdx] = pos[dirIdx] + t - depth;
+  const length = faceValue - pos[dirIdx];
+  return length >= 0.5 ? { pos, length } : null;
+}
+
+/** How far below the outer face the holder sits, in mm. A holder merely
+ *  "nearly flush" with the face leaves zero-thickness slivers after the CSG
+ *  union, so it is kept clear of it. Invisible: the beam ends are inside solid. */
+const HOLDER_RECESS_MM = 0.2;
+
+/**
+ * Candle wick holder: a small tube centred in the pour opening, just below the
+ * outer face, joined to the sprue wall by two crossed roof-shaped beams. The
+ * tube tapers and the beams peak in a narrow ridge so poured wax runs off
+ * instead of pooling. Built in the face's own frame (face normal = +Z), then
+ * rotated/translated into place. The holder is never tilted, even when the
+ * sprue is. Returns null if the opening or the wall is too small to hold it
+ * (needs roughly an 8 mm sprue and a wall of about 1 mm or more).
+ */
 function buildWickHolder(
   Manifold: any,
   o: {
+    /** Sprue radius at the opening, measured in the face plane (the long
+     *  semi-axis, if a tilted sprue makes the opening elliptical). */
     topRadius: number;
-    sprueHeight: number;
+    /** Sprue length available along the face normal; caps the holder thickness. */
+    maxThickness: number;
     wallThickness: number;
-    /** Sprue gate position (start of the sprue along its axis). */
-    spruePos: [number, number, number];
-    axisIdx: number;
+    /** Holder centre for a holder of thickness h sitting just under the face. */
+    centerFor: (h: number) => [number, number, number];
+    /** Euler angles taking +Z onto the face normal. */
     rotation: [number, number, number];
   },
 ): any | null {
@@ -149,7 +247,11 @@ function buildWickHolder(
   const hubRadius = wickRadius + WICK_HUB_WALL_MM;
   if (o.topRadius < hubRadius + 1.5) return null;
 
-  const h = Math.min(3, o.sprueHeight * 0.5);
+  // Never thicker than the wall: beam ends must stay inside solid mold
+  // material, not poke into the cavity below.
+  const h = Math.min(3, o.maxThickness * 0.5, o.wallThickness - HOLDER_RECESS_MM);
+  if (h < 0.8) return null;
+
   // Beams reach past the sprue wall so they fuse into solid mold material.
   const len = 2 * (o.topRadius + Math.min(2, o.wallThickness * 0.25));
   const w = WICK_BEAM_WIDTH_MM / 2;
@@ -167,9 +269,7 @@ function buildWickHolder(
   const bore = Manifold.cylinder(h + 2, wickRadius, wickRadius, 16, true);
   const holder = hub.add(beamA).add(beamB).subtract(bore);
 
-  const pos: [number, number, number] = [...o.spruePos];
-  pos[o.axisIdx] = o.spruePos[o.axisIdx] + o.sprueHeight - h / 2;
-  return holder.rotate(o.rotation).translate(pos);
+  return holder.rotate(o.rotation).translate(o.centerFor(h));
 }
 
 /**
@@ -415,7 +515,13 @@ export async function generateMold(
   // user dragging the slider to 0 and producing a zero-radius cylinder.
   const sprueTopRadius = Math.max(sprueDiameterMm / 2, 1.0);
   const sprueGateRadius = sprueTopRadius / SPRUE_TOP_MULTIPLIER;
-  const ventRadius = sprueGateRadius * VENT_RADIUS_RATIO;
+  // Vent sizing. `ventDiameterMm`: undefined → legacy ratio-based funnel vents;
+  // 0 → no vents; > 0 → straight hairline vents of exactly that diameter.
+  const ventsOff = options.ventDiameterMm === 0;
+  const ventRadius = options.ventDiameterMm
+    ? options.ventDiameterMm / 2
+    : sprueGateRadius * VENT_RADIUS_RATIO;
+  const ventTopRadius = options.ventDiameterMm ? ventRadius : ventRadius * VENT_TAPER_RATIO;
 
   // Clearance margins: how much material must remain between each channel's
   // outer radius and the shell's outer wall. Without these, the sprue and
@@ -467,13 +573,22 @@ export async function generateMold(
     topResult = topResult.subtract(sprue);
 
     // Vent holes at extremities and high points
-    for (const ventPos of channels.ventPositions) {
+    for (const ventPos of ventsOff ? [] : channels.ventPositions) {
+      // With a vent depth set, seat the vent on the cavity (see seatVent);
+      // otherwise the legacy full-height vent from the parting plane.
+      const seat = options.ventDepthMm === undefined
+        ? { pos: ventPos, length: channels.sprueHeight }
+        : seatVent(
+            cleanGeometry, ventPos, axisIdx, channels.spruePos, ventRadius,
+            options.ventDepthMm, channels.spruePos[axisIdx] + channels.sprueHeight,
+          );
+      if (!seat) continue;
       const vent = Manifold.cylinder(
-        channels.sprueHeight,
+        seat.length,
         ventRadius,
-        ventRadius * VENT_TAPER_RATIO,
+        ventTopRadius,
         12,
-      ).rotate(channels.rotation).translate(ventPos);
+      ).rotate(channels.rotation).translate(seat.pos);
 
       topResult = topResult.subtract(vent);
     }
@@ -481,14 +596,18 @@ export async function generateMold(
     if (options.wickHolder) {
       const holder = buildWickHolder(Manifold, {
         topRadius: sprueTopRadius,
-        sprueHeight: channels.sprueHeight,
+        maxThickness: channels.sprueHeight,
         wallThickness,
-        spruePos: channels.spruePos,
-        axisIdx,
+        centerFor: (h) => {
+          const c: [number, number, number] = [...channels.spruePos];
+          c[axisIdx] += channels.sprueHeight - HOLDER_RECESS_MM - h / 2;
+          return c;
+        },
         rotation: channels.rotation,
       });
       // Added AFTER the sprue is subtracted so it isn't cut away.
-      if (holder) topResult = topResult.add(holder);
+      const clipped = holder && clipHolderToShell(holder, fullBox);
+      if (clipped) topResult = topResult.add(clipped);
     }
   }
 
@@ -506,13 +625,27 @@ export async function generateMold(
     const fHi = envelope.moldMin.getComponent(fIdx) + envelope.moldSize.getComponent(fIdx) - sprueMargin;
     const fVal = Math.min(Math.max(fRaw, fLo), Math.max(fLo, fHi));
 
-    const lineCoord: [number, number, number] = [0, 0, 0];
-    lineCoord[axisIdx] = splitPos;
-    lineCoord[fIdx] = fVal;
-    const hit = topHitAlongAxis(
-      cleanGeometry, sIdx, lineCoord[(sIdx + 1) % 3], lineCoord[(sIdx + 2) % 3],
-    );
-    if (hit === null) {
+    // Sprue direction: the sprue axis projected onto the seam, so the channel
+    // lies IN the plane even when the cut is tilted (axis-aligned otherwise).
+    const n = plane.normal as [number, number, number];
+    const dir: [number, number, number] = [0, 0, 0];
+    dir[sIdx] = 1;
+    if (cutAngle !== 0) {
+      const dot = n[sIdx];
+      for (let i = 0; i < 3; i++) dir[i] -= dot * n[i];
+      const len = Math.hypot(dir[0], dir[1], dir[2]);
+      for (let i = 0; i < 3; i++) dir[i] /= len;
+    }
+
+    // A point on the seam at the free coordinate (any s works; use the middle).
+    const midS = (boundingBox.min.getComponent(sIdx) + boundingBox.max.getComponent(sIdx)) / 2;
+    const p0: [number, number, number] = [0, 0, 0];
+    p0[sIdx] = midS;
+    p0[fIdx] = fVal;
+    p0[axisIdx] = (plane.originOffset - n[sIdx] * midS - n[fIdx] * fVal) / n[axisIdx];
+
+    const tHit = topHitAlongRay(cleanGeometry, p0, dir);
+    if (tHit === null) {
       throw new Error(
         `The sprue line along ${sprueAxis.toUpperCase()} does not touch the part at the ` +
         `custom position. Move the sprue position over the model, or change the cut position.`,
@@ -521,38 +654,83 @@ export async function generateMold(
 
     const outerFace = envelope.moldMin.getComponent(sIdx) + envelope.moldSize.getComponent(sIdx);
     // Start a little inside the surface so the channel opens into the cavity.
-    const start = Math.max(hit - sprueGateRadius, envelope.moldMin.getComponent(sIdx));
-    const height = outerFace - start;
-    const rotation = getRotationForAxis(sprueAxis);
-    const pos: [number, number, number] = [0, 0, 0];
-    pos[axisIdx] = splitPos;
-    pos[fIdx] = fVal;
-    pos[sIdx] = start;
+    const tStart = Math.max(
+      tHit - sprueGateRadius,
+      (envelope.moldMin.getComponent(sIdx) - p0[sIdx]) / dir[sIdx],
+    );
+    const start: [number, number, number] = [
+      p0[0] + dir[0] * tStart, p0[1] + dir[1] * tStart, p0[2] + dir[2] * tStart,
+    ];
+    const height = (outerFace - start[sIdx]) / dir[sIdx];
+    const rotation = cutAngle === 0 ? getRotationForAxis(sprueAxis) : rotationForDirection(dir);
 
-    const sprue = Manifold.cylinder(height, sprueGateRadius, sprueTopRadius, 24)
-      .rotate(rotation).translate(pos);
+    // A sprue angled off the face normal has a slanted end cap; extend it so the
+    // cap clears the outer face everywhere (else a thin wedge of wall is left
+    // behind, which can come loose). Same taper, just longer.
+    const extra = cutAngle === 0
+      ? 0
+      : sprueTopRadius * Math.sqrt(1 - dir[sIdx] ** 2) / dir[sIdx] + 0.5;
+    const topR = sprueTopRadius + ((sprueTopRadius - sprueGateRadius) / height) * extra;
+    const sprue = Manifold.cylinder(height + extra, sprueGateRadius, topR, 24)
+      .rotate(rotation).translate(start);
     topResult = topResult.subtract(sprue);
     bottomResult = bottomResult.subtract(sprue);
 
+    // Vents: reuse the normal placement logic in a frame whose "up" is the
+    // sprue direction. Seed the cut at mid-height of the part along that axis.
+    const sprueLat: [number, number, number] = [...start];
+    const ventPlan = computeChannelPositionsForEnvelope(
+      { ...envelope, axis: sprueAxis }, boundingBox, midS, geometry,
+      { sprueMargin, ventMargin }, 0,
+      { sprueOverride: { a: sprueLat[(sIdx + 1) % 3], b: sprueLat[(sIdx + 2) % 3] } },
+    );
+    if (!ventsOff && ventPlan.sprueHeight >= MIN_CHANNEL_HEIGHT) {
+      for (const ventPos of ventPlan.ventPositions) {
+        // Drop vents that would land outside the real (parting-axis) shell,
+        // e.g. outside a cylindrical mold's circle.
+        const [cA, cB] = clampToMoldInterior(ventPos[lA], ventPos[lB], envelope, ventMargin);
+        if (Math.abs(cA - ventPos[lA]) > 1e-6 || Math.abs(cB - ventPos[lB]) > 1e-6) continue;
+        const seat = options.ventDepthMm === undefined
+          ? { pos: ventPos, length: ventPlan.sprueHeight }
+          : seatVent(
+              cleanGeometry, ventPos, sIdx, start, ventRadius, options.ventDepthMm,
+              ventPlan.spruePos[sIdx] + ventPlan.sprueHeight,
+            );
+        if (!seat) continue;
+        // Vents here can straddle the seam; turn the 12-gon half a step so no
+        // vertex edge lies exactly in the parting plane.
+        const vent = Manifold.cylinder(
+          // +0.5 mm so the vent's end cap clears the outer face (no coplanar sliver).
+          seat.length + 0.5, ventRadius, ventTopRadius, 12,
+        ).rotate([0, 0, 15]).rotate(ventPlan.rotation).translate(seat.pos);
+        topResult = topResult.subtract(vent);
+        bottomResult = bottomResult.subtract(vent);
+      }
+    }
+
     if (options.wickHolder) {
       const holder = buildWickHolder(Manifold, {
-        topRadius: sprueTopRadius,
-        sprueHeight: height,
+        // A tilted sprue's opening in the face plane is an ellipse, stretched by 1/cos.
+        topRadius: sprueTopRadius / dir[sIdx],
+        maxThickness: outerFace - start[sIdx],
         wallThickness,
-        spruePos: pos,
-        axisIdx: sIdx,
-        rotation,
+        centerFor: (h) => {
+          // Point on the (possibly tilted) sprue centreline, just under the face.
+          const t = (outerFace - HOLDER_RECESS_MM - h / 2 - start[sIdx]) / dir[sIdx];
+          return [start[0] + dir[0] * t, start[1] + dir[1] * t, start[2] + dir[2] * t];
+        },
+        rotation: getRotationForAxis(sprueAxis),
       });
-      if (holder) {
+      const clipped = holder && clipHolderToShell(holder, fullBox);
+      if (clipped) {
         // The seam runs through the holder; each half keeps its own side.
-        const [above, below] = holder.splitByPlane(
-          plane.normal as [number, number, number],
-          plane.originOffset,
-        );
+        const [above, below] = clipped.splitByPlane(n, plane.originOffset);
         topResult = topResult.add(above);
         bottomResult = bottomResult.add(below);
       }
     }
+    topResult = dropSlivers(Manifold, topResult);
+    bottomResult = dropSlivers(Manifold, bottomResult);
   }
 
   // ── Additional sequential cuts ──

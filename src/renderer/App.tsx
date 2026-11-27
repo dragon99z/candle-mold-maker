@@ -11,7 +11,7 @@ import { loadFile, parseFile } from './utils/fileLoader';
 import { createSampleModel } from './utils/sampleModel';
 import type { Axis, MoldBoxShape } from './types';
 import { colors, radii, spacing, fontSizes, focusVisibleCss } from './theme';
-import { WALL_THICKNESS_RATIO, CLEARANCE_MM, SPRUE_DIAMETER_MM } from './mold/constants';
+import { WALL_THICKNESS_RATIO, CLEARANCE_MM, SPRUE_DIAMETER_MM, VENT_DIAMETER_MM, VENT_DEPTH_MM } from './mold/constants';
 import { translateStepError } from './mold/stepExportErrors';
 import { summarizeRepairs } from './mold/validateMesh';
 import { useTelemetry } from './services/useTelemetry';
@@ -95,6 +95,10 @@ export interface GeneratedParams {
   sprueOverride: { a: number; b: number } | null;
   /** Sprue direction in effect at generate time (null = along the cut axis). */
   sprueAxis: Axis | null;
+  /** Effective vent diameter at generate time (0 = vents off). */
+  ventDiameterMm: number;
+  /** Effective vent depth at generate time (0 = vents off). */
+  ventDepthMm: number;
   /** Additional sequential parting planes used at generate time. Snapshotted
    *  in the result so the staleness check picks up adds, removes, or
    *  individual axis/offset/cutAngle changes — same lifecycle as `cutAngle`
@@ -141,6 +145,13 @@ export interface AppState {
   /** Direction the custom sprue is drilled along; null = same as the cut axis.
    *  Only used while sprueOverride.enabled. */
   sprueAxis: Axis | null;
+  /** Vents on/off. Off by default: an open vent fills with poured wax and
+   *  leaves a stub on the casting; the pour sprue vents the air instead. */
+  vents: boolean;
+  /** Vent diameter in mm, used while `vents` is on. */
+  ventDiameterMm: number;
+  /** Vent depth in mm (reach into the cavity), used while `vents` is on. */
+  ventDepthMm: number;
   autoDetecting: boolean;
   moldGenerated: boolean;
   /**
@@ -214,6 +225,9 @@ const initialState: AppState = {
   moldBoxShape: 'rect',
   sprueOverride: { enabled: false, a: 0, b: 0 },
   sprueAxis: null,
+  vents: false,
+  ventDiameterMm: VENT_DIAMETER_MM,
+  ventDepthMm: VENT_DEPTH_MM,
   autoDetecting: false,
   moldGenerated: false,
   moldPieces: [],
@@ -405,6 +419,8 @@ export default function App() {
       moldBoxShape: state.moldBoxShape,
       sprueOverride: activeSprueOverride,
       sprueAxis: activeSprueOverride ? state.sprueAxis : null,
+      ventDiameterMm: state.vents ? state.ventDiameterMm : 0,
+      ventDepthMm: state.vents ? state.ventDepthMm : 0,
       // Snapshot the current additional planes — same staleness contract as
       // every other field. We deep-clone the entries so mutating the live
       // state.additionalPlanes can't retroactively change generatedParams.
@@ -427,6 +443,8 @@ export default function App() {
           cutAngle: params.cutAngle,
           sprueOverride: params.sprueOverride ?? undefined,
           sprueAxis: params.sprueAxis ?? undefined,
+          ventDiameterMm: params.ventDiameterMm,
+          ventDepthMm: params.ventDepthMm,
           additionalPlanes: params.additionalPlanes.length > 0
             ? params.additionalPlanes
             : undefined,
@@ -489,6 +507,7 @@ export default function App() {
     state.axis, state.planeOffset, state.cutAngle,
     state.wallThicknessRatio, state.clearanceMm, state.sprueDiameterMm,
     state.moldBoxShape, state.sprueOverride, state.sprueAxis,
+    state.vents, state.ventDiameterMm, state.ventDepthMm,
     state.additionalPlanes, state.isHollow, state.wickHolder,
     state.generating, generateMold, telemetry,
   ]);
@@ -700,6 +719,8 @@ export default function App() {
     state.generatedParams.clearanceMm !== state.clearanceMm ||
     state.generatedParams.sprueDiameterMm !== state.sprueDiameterMm ||
     state.generatedParams.moldBoxShape !== state.moldBoxShape ||
+    state.generatedParams.ventDiameterMm !== (state.vents ? state.ventDiameterMm : 0) ||
+    state.generatedParams.ventDepthMm !== (state.vents ? state.ventDepthMm : 0) ||
     sprueOverrideChanged
   );
   const showPartingPlaneIndicator =
@@ -1020,6 +1041,9 @@ export default function App() {
             additionalPlanes: prev.additionalPlanes.map((p, i) => i === index ? plane : p),
           }))}
           onToggleHollow={(isHollow: boolean) => setState(prev => ({ ...prev, isHollow }))}
+          onToggleVents={(vents: boolean) => setState(prev => ({ ...prev, vents }))}
+          onVentDiameterChange={(ventDiameterMm: number) => setState(prev => ({ ...prev, ventDiameterMm }))}
+          onVentDepthChange={(ventDepthMm: number) => setState(prev => ({ ...prev, ventDepthMm }))}
           onSprueAxisChange={(sprueAxis: Axis | null) => setState(prev => ({ ...prev, sprueAxis }))}
           onToggleWickHolder={(wickHolder: boolean) => setState(prev => ({ ...prev, wickHolder }))}
           onSprueOverrideToggle={(enabled: boolean) => setState(prev => ({
@@ -1047,6 +1071,8 @@ export default function App() {
             wallThicknessRatio: WALL_THICKNESS_RATIO,
             clearanceMm: CLEARANCE_MM,
             sprueDiameterMm: SPRUE_DIAMETER_MM,
+            ventDiameterMm: VENT_DIAMETER_MM,
+            ventDepthMm: VENT_DEPTH_MM,
             moldBoxShape: 'rect',
           }))}
           onGenerate={handleGenerate}

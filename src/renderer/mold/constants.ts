@@ -59,6 +59,17 @@ export const SPRUE_TOP_MULTIPLIER = 2.0;
 export const VENT_RADIUS_RATIO = 0.35;
 /** Vent taper: top/bottom radius ratio for demolding. */
 export const VENT_TAPER_RATIO = 1.2;
+
+/** Default vent diameter, in mm, when vents are switched on from the UI.
+ *  Hairline on purpose: wax poured into the mold also runs up an open vent and
+ *  sets as a stub on the casting, so vents are off by default and, when on,
+ *  as thin as the printer can make them. Fixed-diameter vents are straight
+ *  (no funnel taper). */
+export const VENT_DIAMETER_MM = 0.6;
+
+/** Default vent depth, in mm: how far a vent reaches into the cavity below the
+ *  part's surface. Just enough to open into the cavity reliably. */
+export const VENT_DEPTH_MM = 1;
 /** Minimum spacing between vents, as fraction of lateral bbox extent. */
 export const VENT_MIN_SPACING_RATIO = 0.3;
 /** Max candidate vertices to sample when searching for vent positions. */

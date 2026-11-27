@@ -90,6 +90,10 @@ export type WorkerRequest = {
     wickHolder?: boolean;
     /** Sprue direction when different from the parting axis. See GenerateMoldOptions.sprueAxis. */
     sprueAxis?: 'x' | 'y' | 'z';
+    /** Vent diameter in mm; 0 = no vents. See GenerateMoldOptions.ventDiameterMm. */
+    ventDiameterMm?: number;
+    /** Vent depth in mm. See GenerateMoldOptions.ventDepthMm. */
+    ventDepthMm?: number;
   };
 };
 

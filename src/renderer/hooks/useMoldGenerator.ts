@@ -128,6 +128,10 @@ export function useMoldGenerator() {
         wickHolder?: boolean;
         /** Sprue direction when different from the parting axis. See generateMold's sprueAxis. */
         sprueAxis?: Axis;
+        /** Vent diameter in mm; 0 = no vents. See generateMold's ventDiameterMm. */
+        ventDiameterMm?: number;
+        /** Vent depth in mm. See generateMold's ventDepthMm. */
+        ventDepthMm?: number;
       } = {},
     ): Promise<{
       /** Mold pieces in stable order: [0]=top of primary, [1]=bottom of
@@ -174,6 +178,8 @@ export function useMoldGenerator() {
           isHollow: options.isHollow,
           wickHolder: options.wickHolder,
           sprueAxis: options.sprueAxis,
+          ventDiameterMm: options.ventDiameterMm,
+          ventDepthMm: options.ventDepthMm,
         },
       };
 

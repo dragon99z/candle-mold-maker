@@ -70,6 +70,8 @@ ctx.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
         isHollow: req.payload.isHollow,
         wickHolder: req.payload.wickHolder,
         sprueAxis: req.payload.sprueAxis,
+        ventDiameterMm: req.payload.ventDiameterMm,
+        ventDepthMm: req.payload.ventDepthMm,
       },
     );
 

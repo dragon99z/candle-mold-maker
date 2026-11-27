@@ -6,7 +6,7 @@ import {
   computeChannelPositions,
   computeChannelPositionsForEnvelope,
   clampToMoldInterior,
-  fallbackVentSeeds, topHitAlongAxis } from './channelPlacement';
+  fallbackVentSeeds, topHitAlongRay, rotationForDirection } from './channelPlacement';
 import { computeMoldEnvelope } from './moldBox';
 
 function bbox(min: [number, number, number], max: [number, number, number]): THREE.Box3 {
@@ -755,15 +755,37 @@ describe('computeChannelPositionsForEnvelope', () => {
 });
 
 
-describe('topHitAlongAxis', () => {
+describe('topHitAlongRay', () => {
   const cube = new THREE.BoxGeometry(10, 10, 10).toNonIndexed(); // centred, ±5
 
-  it('returns the highest surface crossing along the axis', () => {
-    expect(topHitAlongAxis(cube, 1, 0, 0)).toBeCloseTo(5); // along Y, through (z=0, x=0)
-    expect(topHitAlongAxis(cube, 2, 2, -3)).toBeCloseTo(5); // along Z
+  it('returns the largest crossing parameter along the ray', () => {
+    expect(topHitAlongRay(cube, [0, 0, 0], [0, 1, 0])).toBeCloseTo(5);          // up through the top face
+    expect(topHitAlongRay(cube, [2, -3, 0], [0, 0, 1])).toBeCloseTo(5);
+    // 45° in the YZ plane from the centre exits at the corner edge: t = 5·√2
+    const k = Math.SQRT1_2;
+    expect(topHitAlongRay(cube, [0, 0, 0], [0, k, k])).toBeCloseTo(5 / k);
   });
 
   it('returns null when the line misses the part', () => {
-    expect(topHitAlongAxis(cube, 1, 8, 0)).toBeNull();
+    expect(topHitAlongRay(cube, [8, 0, 0], [0, 1, 0])).toBeNull();
+  });
+});
+
+describe('rotationForDirection', () => {
+  it('maps +Z onto the requested direction (Manifold rotation order)', async () => {
+    const { Manifold } = await (await import('./manifoldBridge')).getManifold();
+    const d: [number, number, number] = [0.3, -0.5, 0.8];
+    const len = Math.hypot(...d);
+    const u = d.map(v => v / len) as [number, number, number];
+    // Long thin rod along +Z, rotated; its far end must sit at 10·u.
+    const rod = Manifold.cylinder(10, 0.01, 0.01, 8).rotate(rotationForDirection(u));
+    const bb = rod.boundingBox();
+    for (let i = 0; i < 3; i++) {
+      const end = u[i] * 10;
+      const lo = Math.min(0, end) - 0.02, hi = Math.max(0, end) + 0.02;
+      expect(bb.min[i]).toBeGreaterThanOrEqual(lo);
+      expect(bb.max[i]).toBeLessThanOrEqual(hi);
+      expect(Math.abs(bb.max[i] - bb.min[i])).toBeGreaterThan(Math.abs(end) - 0.05);
+    }
   });
 });
